@@ -83,8 +83,9 @@ Weergave: de pagina vult het hele scherm. Body-klasse `arr-docentenpagina` (via 
 `_elementor_data` of de vastgelegde URL) plus `:has(.arr-doc)` halen padding, marges en maximale breedte
 van Elementor-containers weg. Onder de kop staat alles in `.arr-hoofd`, met een breedte per scherm
 (`--breedte`: lijst 960, overzicht 1040, kalender/leerling 1120, maandoverzicht 1480 px); de kop lijnt daarop uit.
-Vanaf 700 px: statusknoppen met tekst, lijst en voortgang als kaarten. Vanaf 960 px: kop met titel links en
-schakelaar/navigatie rechts; Mijn groepen in twee kolommen; kalender met grotere dagen (incl. "12/20") en een
+Vanaf 700 px: statusknoppen met tekst, lijst en voortgang als kaarten. Vanaf 960 px: kop met de titel op een
+eigen regel en daaronder schakelaar, lesnavigatie en knoppen in één rij (naast de titel liepen ze bij een lange
+groepsnaam door de titel heen); Mijn groepen in twee kolommen; kalender met grotere dagen (incl. "12/20") en een
 zijkolom met legenda; leerling in twee kolommen (aanwezigheid + contact links, notities rechts); inloggen als
 gecentreerde kaart.
 

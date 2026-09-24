@@ -6180,16 +6180,18 @@ function arrahma_docenten_css(): string {
 
 /* Desktop */
 @media (min-width:960px){
-  .arr-doc .arr-kop{grid-template-columns:minmax(0,1fr) auto;column-gap:32px;align-items:end;padding-top:22px;padding-bottom:24px}
-  .arr-doc .arr-kop-rij{grid-column:1/-1}
+  /* Titel op een eigen regel en de knoppen daaronder in één rij: naast elkaar lopen ze bij een lange
+     groepsnaam door de titel heen. */
+  .arr-doc .arr-kop{padding-top:22px;padding-bottom:24px}
   .arr-doc .arr-kop h2{font-size:1.75rem}
-  .arr-doc .arr-kop-na{display:flex;align-items:center;gap:16px}
+  .arr-doc .arr-kop-na{display:flex;align-items:center;flex-wrap:wrap;gap:12px 16px}
+  .arr-doc .arr-kop-na>*{flex:0 0 auto}
   .arr-doc .arr-kop-na .arr-wissel{width:260px}
-  .arr-doc .arr-kop-na .arr-datumnav{width:380px}
+  .arr-doc .arr-kop-na .arr-datumnav{flex:1 1 300px;min-width:280px;max-width:420px}
   .arr-doc .arr-kop-na .arr-acties{width:340px}
   .arr-doc .arr-inhoud{padding:24px 16px}
 
-  .arr-doc .arr-kop-na .arr-samenvatting{width:420px}
+  .arr-doc .arr-kop-na .arr-samenvatting{flex:1 1 380px;max-width:520px;width:auto}
   .arr-doc .arr-filters{padding:20px 16px 12px}
   .arr-doc .arr-dg-lijst{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;padding:0 16px;align-items:start}
   .arr-doc .arr-dg{border:1px solid var(--lijn);border-radius:18px;overflow:hidden;margin:0}
