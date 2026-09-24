@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.17.0
+ * Version:     1.17.1
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.17.0' );
+define( 'ARRAHMA_VERSION',     '1.17.1' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -4047,6 +4047,22 @@ function arrahma_klassen_van_slot( string $slot ): array {
     return $uit;
 }
 
+/** Vergelijksleutel voor klasnamen: hoofdletters en dubbele spaties tellen niet mee. */
+function arrahma_klasnaam_sleutel( string $naam ): string {
+    $naam = preg_replace( '/\s+/u', ' ', trim( $naam ) );
+    return function_exists( 'mb_strtolower' ) ? mb_strtolower( $naam, 'UTF-8' ) : strtolower( $naam );
+}
+
+/** Bestaat er in dit blok al een klas met deze naam? $negeer slaat de klas over die hernoemd wordt. */
+function arrahma_klasnaam_bezet( string $slot, string $naam, string $negeer = '' ): bool {
+    $sleutel = arrahma_klasnaam_sleutel( $naam );
+    foreach ( arrahma_klassen() as $id => $klas ) {
+        if ( (string) $id === $negeer || ( $klas['slot'] ?? '' ) !== $slot ) continue;
+        if ( arrahma_klasnaam_sleutel( (string) ( $klas['naam'] ?? '' ) ) === $sleutel ) return true;
+    }
+    return false;
+}
+
 /** Leesbare naam van een lesblok/lesgroep inclusief doelgroep, bijv. "Broeders 17+ · Zondag 09:30–11:00 — Niveau 1…". */
 function arrahma_slot_naam( string $slot ): string {
     $groep = arrahma_groepen()[ $slot ] ?? null;
@@ -5351,6 +5367,23 @@ function arrahma_docenten_klassen( string $basis, string $slot ): void {
     }
 
     echo '<p class="arr-sub">Docenten koppelen aan een klas doet het bestuur in wp-admin, onder <em>Inschrijvingen → Klassen &amp; docenten</em>.</p></div>';
+    arrahma_docenten_formulier_js();
+}
+
+/** Voorkomt dat een dubbele tik op een knop het formulier twee keer verstuurt (en zo twee klassen maakt). */
+function arrahma_docenten_formulier_js(): void {
+    ?>
+    <script>
+    document.addEventListener('submit', function (ev) {
+      var f = ev.target;
+      if (ev.defaultPrevented || !f.querySelector || !f.querySelector('[name="arrahma_beheer_actie"]')) return;
+      if (f.getAttribute('data-bezig')) { ev.preventDefault(); return; }
+      f.setAttribute('data-bezig', '1');
+      var knop = f.querySelector('button[type=submit], button:not([type])');
+      if (knop) setTimeout(function () { knop.disabled = true; }, 0);   // pas uitschakelen nadat de POST vertrokken is
+    });
+    </script>
+    <?php
 }
 
 /** Selectie en filters op het klassenscherm; zonder JavaScript blijft alles zichtbaar en werkt het formulier gewoon. */
@@ -6226,6 +6259,8 @@ function arrahma_klassen_actie( string $actie ): array {
             $slot = $post( 'slot' );
             $n    = $naam( 'naam' );
             if ( ! isset( $slots[ $slot ] ) || $n === '' ) return [ false, 'Kies een groep en vul een naam in.' ];
+            // Dubbele namen weigeren; dat vangt meteen een dubbele klik of een herhaalde POST op.
+            if ( arrahma_klasnaam_bezet( $slot, $n ) ) return [ false, 'Er bestaat al een klas "' . $n . '" in dit blok.' ];
             $id = 'k' . substr( md5( uniqid( '', true ) ), 0, 10 );
             $klassen[ $id ] = [ 'slot' => $slot, 'naam' => $n ];
             update_option( ARRAHMA_KLASSEN_OPTION, $klassen, false );
@@ -6235,6 +6270,9 @@ function arrahma_klassen_actie( string $actie ): array {
             $id = $post( 'klas' );
             $n  = $naam( 'naam' );
             if ( ! isset( $klassen[ $id ] ) || $n === '' ) return [ false, 'Vul een naam in.' ];
+            if ( arrahma_klasnaam_bezet( (string) ( $klassen[ $id ]['slot'] ?? '' ), $n, (string) $id ) ) {
+                return [ false, 'Er bestaat al een klas "' . $n . '" in dit blok.' ];
+            }
             $klassen[ $id ]['naam'] = $n;
             update_option( ARRAHMA_KLASSEN_OPTION, $klassen, false );
             return [ true, 'Klas hernoemd.' ];
@@ -6339,6 +6377,26 @@ function arrahma_klassen_actie( string $actie ): array {
     return [ false, 'Onbekende actie.' ];
 }
 
+add_action( 'admin_init', 'arrahma_klassen_post' );
+
+/**
+ * Verwerkt de formulieren van de Klassen-pagina vóór de uitvoer en stuurt daarna door.
+ * Zonder die omleiding maakt een herladen van de pagina de vorige actie nog een keer.
+ */
+function arrahma_klassen_post(): void {
+    if ( ! isset( $_POST['arrahma_klassen_actie'] ) || ! current_user_can( 'manage_options' ) ) return;
+    if ( sanitize_key( wp_unslash( $_GET['page'] ?? '' ) ) !== 'arrahma-klassen' ) return;
+    check_admin_referer( 'arrahma_klassen' );
+
+    $melding = arrahma_klassen_actie( sanitize_key( wp_unslash( $_POST['arrahma_klassen_actie'] ) ) );
+    set_transient( 'arrahma_klassen_melding_' . get_current_user_id(), $melding, 60 );
+    wp_safe_redirect( add_query_arg(
+        [ 'page' => 'arrahma-klassen', 'tab' => sanitize_key( wp_unslash( $_GET['tab'] ?? 'klassen' ) ) ],
+        admin_url( 'admin.php' )
+    ) );
+    exit;
+}
+
 function arrahma_klassen_page(): void {
     if ( ! current_user_can( 'manage_options' ) ) return;
 
@@ -6346,9 +6404,12 @@ function arrahma_klassen_page(): void {
     $tab  = sanitize_key( $_GET['tab'] ?? 'klassen' );
     if ( ! isset( $tabs[ $tab ] ) ) $tab = 'klassen';
 
-    $melding = null;
-    if ( isset( $_POST['arrahma_klassen_actie'] ) && check_admin_referer( 'arrahma_klassen' ) ) {
-        $melding = arrahma_klassen_actie( sanitize_key( wp_unslash( $_POST['arrahma_klassen_actie'] ) ) );
+    $sleutel_melding = 'arrahma_klassen_melding_' . get_current_user_id();
+    $melding         = get_transient( $sleutel_melding );
+    if ( is_array( $melding ) ) {
+        delete_transient( $sleutel_melding );
+    } else {
+        $melding = null;
     }
     ?>
     <div class="wrap">
