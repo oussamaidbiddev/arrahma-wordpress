@@ -55,9 +55,29 @@ Variabelen (`arrahma_email_variabelen()`):
 - **e-mail**: `aanhef` (leeg als het de naam van een kind zou zijn), `namen` ("A en B"), `aantal`, `email`,
   `gekozen_doelgroep`, `leeftijdsgroep`, `startdatum`, `incasso`, `ouderavond_link`
 - **per inschrijving**: `voornaam`, `achternaam`, `naam`, `doelgroep`, `niveau`, `dag`, `tijd`, `lesmoment`,
-  `geboortedatum`, `woonplaats` — buiten een herhaling samengevoegd ("Aisha en Yusuf")
+  `geboortedatum`, `woonplaats`, `startdatum` — buiten een herhaling samengevoegd ("Aisha en Yusuf")
 - **blokken** (alleen in de tekst, niet in het onderwerp): `lesmomenten`, `gegevens`, `ouderavond_knop`,
   `ondertekening`, `ondertekening_vereniging`
+
+## Startdata per doelgroep (1.18.0)
+
+`{startdatum}` was één constante (`ARRAHMA_START_LESSEN`) en gold dus alleen voor de kinderen. Sinds
+1.18.0 staat er per doelgroep een startdatum onder **Inschrijvingen → Instellingen** (optie
+`arrahma_startdata`, autoload uit):
+
+```php
+[ 'standaard' => 'maandag 5 oktober 2026', 'zusters_volwassenen' => 'dinsdag 13 oktober 2026' ]
+```
+
+- Vrije tekst (max. `ARRAHMA_STARTDATUM_MAX` = 80 tekens), want soms is het "in de week van 6 oktober".
+- Leeg veld = niet bewaard; die doelgroep volgt `standaard`, en `standaard` valt terug op
+  `ARRAHMA_START_LESSEN`. Zo verandert er niets aan bestaande teksten zolang niemand iets invult.
+- `arrahma_startdatum( $categorie )` geeft de datum van één doelgroep,
+  `arrahma_startdatum_voor_rijen( $rows )` die van een hele e-mail: alle doelgroepen in die e-mail
+  dezelfde datum → die datum, anders de algemene.
+- In de tekst: `{startdatum}` = de datum van de e-mail; binnen `[per inschrijving]` de datum van díe
+  ingeschrevene (bij een naamconflict wint de e-mailwaarde, omdat `arrahma_render_template()` de
+  teksttabel links van de `+` zet). Zo noem je bij een adres met twee doelgroepen beide datums.
 
 ## Huisstijl
 

@@ -194,9 +194,11 @@ Elke lesmoment-tabel begint met een **Naam**-regel, ook bij één ingeschrevene,
 uit de aanhef hoeft af te leiden over wie het gaat. Bij meerdere staat er "Lesmoment 1", "Lesmoment 2"
 boven de tabellen.
 
-**Startdatum van de lessen** staat in `ARRAHMA_START_LESSEN` (nu `maandag 5 oktober 2026`) en wordt
-alleen in de kinderenversie getoond, in een uitgelicht blok onder het lesmoment. Elk schooljaar is dat
-één constante bijwerken.
+**Startdatum van de lessen** stond in `ARRAHMA_START_LESSEN` (nu `maandag 5 oktober 2026`) en werd
+alleen in de kinderenversie getoond, in een uitgelicht blok onder het lesmoment. Sinds 1.18.0 is er een
+startdatum **per doelgroep** onder *Inschrijvingen → Instellingen*; de constante is nog de terugval voor
+doelgroepen zonder eigen datum. `{startdatum}` kan daardoor ook in de 12+-teksten, bijvoorbeeld in de
+definitieve plaatsing voor de zusters. Zie `docs/specs/bewerkbare-emails.md`.
 
 > **Waarom "de lessen starten op" en niet "de eerste les is op".** 5 oktober 2026 is een maandag,
 > terwijl de kinderen-lesblokken op verschillende dagen vallen (za/zo, ma/wo, di/do). Alleen voor het

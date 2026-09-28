@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.17.1
+ * Version:     1.18.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.17.1' );
+define( 'ARRAHMA_VERSION',     '1.18.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -40,8 +40,14 @@ define( 'ARRAHMA_SLOT_STATUS_OPTION',    'arrahma_slot_status' );
 define( 'ARRAHMA_SLOT_CAP_OPTION',       'arrahma_slot_caps' );
 
 // Startdatum van het lesjaar, zoals genoemd in de plaatsingsmail voor kinderen.
-// Elk schooljaar hier bijwerken — de tekst eromheen hoeft dan niet aangeraakt te worden.
+// Dit is de terugval; per doelgroep in te stellen onder Inschrijvingen → Instellingen.
 define( 'ARRAHMA_START_LESSEN', 'maandag 5 oktober 2026' );
+
+// Startdata per doelgroep: [ 'standaard' => tekst, '<categorie>' => tekst ]. Ontbrekend = 'standaard'.
+define( 'ARRAHMA_STARTDATA_OPTION',      'arrahma_startdata' );
+
+// Zo lang mag een startdatum zijn; het is vrije tekst ("maandag 5 oktober 2026", "in de week van 6 oktober").
+define( 'ARRAHMA_STARTDATUM_MAX', 80 );
 
 // Lesgroepen met status 'op_uitnodiging' verschijnen alleen als de bezoeker hun sleutel
 // meekrijgt in de URL: ?toegang=br_volw_n5_zo (meerdere gescheiden door komma's).
@@ -893,6 +899,45 @@ function arrahma_format_date( ?string $date ): string {
  * gevolgd door één gedeeld blok met contact-, adres- en betaalgegevens.
  */
 /**
+ * Startdata van de lessen per doelgroep: [ 'standaard' => tekst, '<categorie>' => tekst ].
+ * Vrije tekst, want soms is het "in de week van 6 oktober" in plaats van één datum.
+ */
+function arrahma_startdata(): array {
+    $opgeslagen = get_option( ARRAHMA_STARTDATA_OPTION, [] );
+    if ( ! is_array( $opgeslagen ) ) $opgeslagen = [];
+
+    $uit = [ 'standaard' => ARRAHMA_START_LESSEN ];
+    if ( isset( $opgeslagen['standaard'] ) && trim( (string) $opgeslagen['standaard'] ) !== '' ) {
+        $uit['standaard'] = trim( (string) $opgeslagen['standaard'] );
+    }
+    foreach ( arrahma_category_labels() as $cat => $label ) {
+        $waarde = trim( (string) ( $opgeslagen[ $cat ] ?? '' ) );
+        if ( $waarde !== '' ) $uit[ $cat ] = $waarde;
+    }
+    return $uit;
+}
+
+/** Startdatum voor één doelgroep; zonder eigen datum geldt de algemene. */
+function arrahma_startdatum( string $categorie = '' ): string {
+    $data = arrahma_startdata();
+    return $data[ $categorie ] ?? $data['standaard'];
+}
+
+/**
+ * Startdatum voor een hele e-mail: de datum van de doelgroepen in die e-mail als die allemaal
+ * hetzelfde is, anders de algemene. Zo klopt {startdatum} ook bij een adres met twee doelgroepen.
+ */
+function arrahma_startdatum_voor_rijen( array $rows ): string {
+    $gevonden = [];
+    foreach ( $rows as $row ) {
+        $r = arrahma_row_to_array( $row );
+        $gevonden[ arrahma_startdatum( (string) ( $r['inschrijving_voor'] ?? '' ) ) ] = true;
+    }
+    $sleutels = array_keys( $gevonden );   // array_key_first() bestaat pas vanaf PHP 7.3
+    return count( $sleutels ) === 1 ? (string) $sleutels[0] : arrahma_startdatum();
+}
+
+/**
  * Wie leest deze e-mail? Bepaalt de aanspreekvorm.
  *
  *   'ouder'   — alle rijen zijn kinderen; de lezer is de ouder/verzorger, niet de ingeschrevene
@@ -1332,7 +1377,7 @@ function arrahma_email_variabelen(): array {
             'email'             => 'E-mailadres van de ontvanger.',
             'gekozen_doelgroep' => 'De doelgroep die je bij het versturen kiest (kort, bijv. "Kinderen"); leeg bij "Alle doelgroepen".',
             'leeftijdsgroep'    => '"jongeren" of "volwassenen" als iedereen in de e-mail in die groep valt, anders leeg.',
-            'startdatum'        => 'Startdatum van de lessen: ' . ARRAHMA_START_LESSEN . '.',
+            'startdatum'        => 'Startdatum van de lessen van de doelgroep(en) in deze e-mail (nu: ' . arrahma_startdatum() . '). Per doelgroep in te stellen onder Inschrijvingen → Instellingen.',
             'incasso'           => 'Zin over de incasso, volgens de gekozen betaalwijze.',
             'ouderavond_link'   => 'Persoonlijke, vooraf ingevulde link naar het ouderavond-formulier.',
         ],
@@ -1347,6 +1392,7 @@ function arrahma_email_variabelen(): array {
             'lesmoment'     => 'Lesmoment zoals in het overzicht (dag, tijd en eventueel niveau).',
             'geboortedatum' => 'Geboortedatum (dd-mm-jjjj).',
             'woonplaats'    => 'Woonplaats.',
+            'startdatum'    => 'Startdatum van de lessen van díe doelgroep; handig in [per inschrijving].',
         ],
         'blok' => [
             'lesmomenten'              => 'Tabel met per ingeschrevene naam, dag en tijd.',
@@ -1378,6 +1424,7 @@ function arrahma_email_context( string $email, array $rows, array $extra = [] ):
             'lesmoment'     => ! empty( $r['rooster'] ) ? arrahma_roster_label( (string) $r['rooster'] ) : '',
             'geboortedatum' => ! empty( $r['geboortedatum'] ) ? arrahma_format_date( (string) $r['geboortedatum'] ) : '',
             'woonplaats'    => trim( (string) ( $r['woonplaats'] ?? '' ) ),
+            'startdatum'    => arrahma_startdatum( (string) ( $r['inschrijving_voor'] ?? '' ) ),
         ];
     }
 
@@ -1398,7 +1445,7 @@ function arrahma_email_context( string $email, array $rows, array $extra = [] ):
             'email'             => $email,
             'gekozen_doelgroep' => ( $dg !== '' && isset( $cats[ $dg ] ) ) ? arrahma_category_short_label( $dg ) : '',
             'leeftijdsgroep'    => ( count( $groepen ) === 1 && $groepen[0] !== '' ) ? $groepen[0] : '',
-            'startdatum'        => ARRAHMA_START_LESSEN,
+            'startdatum'        => arrahma_startdatum_voor_rijen( $rows ),
             'incasso'           => html_entity_decode( arrahma_incasso_zin( (string) ( $rows[0]['betaalwijze'] ?? 'maandelijks' ) ), ENT_QUOTES, 'UTF-8' ),
             'ouderavond_link'   => arrahma_ouderavond_prefill_url( $email, $namen ),
         ],
@@ -3573,6 +3620,19 @@ function arrahma_settings_page() {
         }
         update_option( ARRAHMA_SLOT_CAP_OPTION, $caps_new );
 
+        // ── Startdatum per doelgroep; leeg betekent: de algemene startdatum geldt.
+        $start_in  = (array) ( $_POST['startdatum'] ?? [] );
+        $start_new = [];
+        foreach ( array_merge( [ 'standaard' ], array_keys( arrahma_category_labels() ) ) as $key ) {
+            $waarde = trim( sanitize_text_field( wp_unslash( $start_in[ $key ] ?? '' ) ) );
+            if ( $waarde !== '' ) {
+                $start_new[ $key ] = function_exists( 'mb_substr' )
+                    ? mb_substr( $waarde, 0, ARRAHMA_STARTDATUM_MAX )
+                    : substr( $waarde, 0, ARRAHMA_STARTDATUM_MAX );
+            }
+        }
+        update_option( ARRAHMA_STARTDATA_OPTION, $start_new, false );
+
         $notice = 'Instellingen opgeslagen.';
     }
 
@@ -3580,6 +3640,9 @@ function arrahma_settings_page() {
     $message       = arrahma_closed_message();
     $slot_statuses = arrahma_slot_statuses();
     $slot_caps     = arrahma_slot_caps();
+    $startdata     = get_option( ARRAHMA_STARTDATA_OPTION, [] );
+    if ( ! is_array( $startdata ) ) $startdata = [];
+    $start_alg     = arrahma_startdatum();
     ?>
     <div class="wrap">
       <h1 style="display:flex;align-items:center;gap:.5rem">
@@ -3694,6 +3757,41 @@ function arrahma_settings_page() {
                     </td>
                   </tr>
             <?php endforeach; ?>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1.25rem 1.5rem;max-width:860px;margin-top:1.25rem">
+          <h2 style="font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:#2d3a4a;margin:0 0 .5rem">Startdata van de lessen</h2>
+          <p style="color:#888;font-size:.85rem;margin:0 0 1rem">
+            Wat <code>{startdatum}</code> in de e-mails invult. Vrije tekst, dus ook
+            &ldquo;in de week van 6 oktober&rdquo; mag. Laat een doelgroep leeg om de algemene startdatum te gebruiken.
+            Krijgt één e-mail doelgroepen met verschillende startdata, dan valt <code>{startdatum}</code> terug op de
+            algemene; met <code>[per inschrijving]{startdatum}[/per inschrijving]</code> noem je ze allebei.
+          </p>
+
+          <table class="wp-list-table widefat striped" style="border-radius:8px;overflow:hidden">
+            <tbody>
+              <tr>
+                <td style="width:320px"><strong>Algemeen</strong><br><span style="color:#888;font-size:.85rem">geldt voor elke doelgroep zonder eigen datum</span></td>
+                <td>
+                  <input type="text" name="startdatum[standaard]" class="large-text"
+                         value="<?= esc_attr( (string) ( $startdata['standaard'] ?? '' ) ) ?>"
+                         maxlength="<?= (int) ARRAHMA_STARTDATUM_MAX ?>"
+                         placeholder="<?= esc_attr( ARRAHMA_START_LESSEN ) ?>">
+                </td>
+              </tr>
+              <?php foreach ( arrahma_active_categories() as $cat ) : ?>
+                <tr>
+                  <td><?= esc_html( arrahma_category_labels()[ $cat ] ?? $cat ) ?></td>
+                  <td>
+                    <input type="text" name="startdatum[<?= esc_attr( $cat ) ?>]" class="large-text"
+                           value="<?= esc_attr( (string) ( $startdata[ $cat ] ?? '' ) ) ?>"
+                           maxlength="<?= (int) ARRAHMA_STARTDATUM_MAX ?>"
+                           placeholder="<?= esc_attr( $start_alg ) ?>">
+                  </td>
+                </tr>
+              <?php endforeach; ?>
             </tbody>
           </table>
         </div>
