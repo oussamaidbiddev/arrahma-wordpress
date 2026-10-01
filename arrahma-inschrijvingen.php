@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.18.0
+ * Version:     1.19.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.18.0' );
+define( 'ARRAHMA_VERSION',     '1.19.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -2517,6 +2517,93 @@ function arrahma_blank_entry_values(): array {
 }
 
 /**
+ * Valideert en bewaart één inschrijving. Gedeeld door wp-admin en de beheerpagina op /docenten.
+ *
+ * $velden bepaalt welke kolommen meegaan: de docentenpagina laat de bankgegevens weg, en wat
+ * er niet in staat blijft bij bewerken ongemoeid. Bij een nieuwe rij worden de overige kolommen
+ * leeg ingevuld, want een paar daarvan zijn NOT NULL zonder standaardwaarde.
+ *
+ * Geeft [ 'id' => int, 'fouten' => string[] ]; $id is bij een nieuwe rij het nieuwe id.
+ */
+function arrahma_sla_inschrijving_op( int $id, array $values, array $velden ): array {
+    global $wpdb;
+    $table  = $wpdb->prefix . ARRAHMA_TABLE;
+    $nieuw  = ( $id === 0 );
+    $fouten = [];
+    $heeft  = function ( string $veld ) use ( $velden ) { return in_array( $veld, $velden, true ); };
+
+    if ( $heeft( 'inschrijving_voor' ) && ! isset( arrahma_category_labels()[ $values['inschrijving_voor'] ?? '' ] ) ) {
+        $fouten[] = 'Ongeldige categorie.';
+    }
+    if ( $heeft( 'voornaam' ) && trim( (string) ( $values['voornaam'] ?? '' ) ) === '' ) {
+        $fouten[] = 'Voornaam en achternaam zijn verplicht.';
+    } elseif ( $heeft( 'achternaam' ) && trim( (string) ( $values['achternaam'] ?? '' ) ) === '' ) {
+        $fouten[] = 'Voornaam en achternaam zijn verplicht.';
+    }
+    if ( $heeft( 'email' ) && ! is_email( (string) ( $values['email'] ?? '' ) ) ) {
+        $fouten[] = 'Vul een geldig e-mailadres in.';
+    }
+    if ( $heeft( 'geboortedatum' ) && (string) ( $values['geboortedatum'] ?? '' ) !== ''
+        && ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', (string) $values['geboortedatum'] ) ) {
+        $fouten[] = 'Geboortedatum moet de vorm jjjj-mm-dd hebben.';
+    }
+    if ( $heeft( 'rooster' ) && (string) ( $values['rooster'] ?? '' ) !== ''
+        && ! isset( arrahma_roster_labels()[ $values['rooster'] ] ) ) {
+        $fouten[] = 'Ongeldig lesdagen-tijdslot.';
+    }
+    if ( $heeft( 'niveau' ) && (string) ( $values['niveau'] ?? '' ) !== ''
+        && ! isset( arrahma_niveau_labels()[ $values['niveau'] ] ) ) {
+        $fouten[] = 'Ongeldig niveau.';
+    }
+    if ( $heeft( 'status' ) && ! in_array( $values['status'] ?? '', arrahma_statussen(), true ) ) {
+        $fouten[] = 'Ongeldige status.';
+    }
+
+    // Capaciteitscontrole: de rij zelf telt niet mee tegen zijn eigen tijdslot.
+    $rooster = (string) ( $values['rooster'] ?? '' );
+    $actief  = ! $heeft( 'status' ) || ( $values['status'] ?? '' ) !== 'uitgeschreven';
+    if ( ! $fouten && $heeft( 'rooster' ) && $rooster !== '' && $actief ) {
+        $bezet = arrahma_rooster_count( $rooster, $id );
+        $cap   = arrahma_cap_for( $rooster );
+        if ( $bezet >= $cap ) {
+            $fouten[] = sprintf( 'Dit tijdslot zit vol (%d/%d) — %s. Kies een ander tijdslot.',
+                $bezet, $cap, arrahma_roster_label( $rooster ) );
+        }
+    }
+    if ( $fouten ) return [ 'id' => $id, 'fouten' => $fouten ];
+
+    $kolommen = $nieuw ? arrahma_editable_fields() : $velden;
+    $data     = [];
+    $formats  = [];
+    $leeg     = arrahma_blank_entry_values();
+
+    // Verhuist de leerling naar een ander blok, dan hoort hij niet meer bij zijn oude klas.
+    if ( ! $nieuw && $heeft( 'rooster' ) ) {
+        $oud = (string) $wpdb->get_var( $wpdb->prepare( "SELECT rooster FROM {$table} WHERE id = %d", $id ) );
+        if ( $oud !== $rooster ) {
+            $data['klas'] = '';
+            $formats[]    = '%s';
+        }
+    }
+    foreach ( $kolommen as $f ) {
+        $waarde      = array_key_exists( $f, $values ) && $heeft( $f ) ? $values[ $f ] : ( $leeg[ $f ] ?? '' );
+        $data[ $f ]  = ( $f === 'geboortedatum' ) ? ( $waarde ?: null ) : $waarde;
+        $formats[]   = ( $f === 'cp_anders' ) ? '%d' : '%s';
+    }
+
+    if ( $nieuw ) {
+        if ( $wpdb->insert( $table, $data, $formats ) === false ) {
+            return [ 'id' => 0, 'fouten' => [ 'Opslaan in de database is mislukt.' ] ];
+        }
+        return [ 'id' => (int) $wpdb->insert_id, 'fouten' => [] ];
+    }
+    if ( $wpdb->update( $table, $data, [ 'id' => $id ], $formats, [ '%d' ] ) === false ) {
+        return [ 'id' => $id, 'fouten' => [ 'Opslaan in de database is mislukt.' ] ];
+    }
+    return [ 'id' => $id, 'fouten' => [] ];
+}
+
+/**
  * Formulier voor één inschrijving (GET toont, POST slaat op).
  *
  * $id === 0 betekent: nieuwe inschrijving, handmatig toegevoegd vanuit het overzicht.
@@ -2552,70 +2639,18 @@ function arrahma_render_edit_form( int $id ) {
                 : sanitize_text_field( wp_unslash( $_POST[ $f ] ?? '' ) );
         }
 
-        if ( ! in_array( $values['inschrijving_voor'], array_keys( arrahma_category_labels() ), true ) ) {
-            $errors[] = 'Ongeldige categorie.';
-        }
-        if ( $values['voornaam'] === '' || $values['achternaam'] === '' ) {
-            $errors[] = 'Voornaam en achternaam zijn verplicht.';
-        }
-        if ( ! is_email( $values['email'] ) ) {
-            $errors[] = 'Vul een geldig e-mailadres in.';
-        }
-        if ( $values['geboortedatum'] !== '' && ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $values['geboortedatum'] ) ) {
-            $errors[] = 'Geboortedatum moet de vorm jjjj-mm-dd hebben.';
-        }
-        if ( $values['rooster'] !== '' && ! isset( arrahma_roster_labels()[ $values['rooster'] ] ) ) {
-            $errors[] = 'Ongeldig lesdagen-tijdslot.';
-        }
-        if ( $values['niveau'] !== '' && ! isset( arrahma_niveau_labels()[ $values['niveau'] ] ) ) {
-            $errors[] = 'Ongeldig niveau.';
-        }
-        if ( ! in_array( $values['status'], arrahma_statussen(), true ) ) {
-            $errors[] = 'Ongeldige status.';
-        }
+        // datum_inschrijving laten we bij een nieuwe rij aan de kolomstandaard (CURRENT_TIMESTAMP) over.
+        $uitkomst = arrahma_sla_inschrijving_op( $id, $values, arrahma_editable_fields() );
+        $errors   = $uitkomst['fouten'];
 
-        // ── Capaciteitscontrole: de rij zelf telt niet mee tegen zijn eigen tijdslot
-        if ( empty( $errors ) && $values['rooster'] !== '' ) {
-            $bezet = arrahma_rooster_count( $values['rooster'], $id );
-            $cap   = arrahma_cap_for( $values['rooster'] );
-            if ( $bezet >= $cap ) {
-                $errors[] = sprintf(
-                    'Dit tijdslot zit vol (%d/%d) — %s. Kies een ander tijdslot.',
-                    $bezet,
-                    $cap,
-                    arrahma_roster_label( $values['rooster'] )
-                );
-            }
-        }
-
-        if ( empty( $errors ) ) {
-            $data    = [];
-            $formats = [];
-            foreach ( arrahma_editable_fields() as $f ) {
-                $data[ $f ] = ( $f === 'geboortedatum' ) ? ( $values[ $f ] ?: null ) : $values[ $f ];
-                $formats[]  = ( $f === 'cp_anders' ) ? '%d' : '%s';
-            }
-
-            if ( $nieuw ) {
-                // datum_inschrijving laten we aan de kolomstandaard (CURRENT_TIMESTAMP) over.
-                if ( $wpdb->insert( $table, $data, $formats ) === false ) {
-                    $errors[] = 'Opslaan in de database is mislukt.';
-                } else {
-                    // Vanaf hier is het een gewone bewerking van de zojuist aangemaakte rij.
-                    // Zo levert een herlaadde pagina geen tweede inschrijving op.
-                    $id     = (int) $wpdb->insert_id;
-                    $nieuw  = false;
-                    $notice = 'Inschrijving toegevoegd. Er is geen e-mail verstuurd.';
-                    $entry  = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", $id ) );
-                    $values = arrahma_row_to_array( $entry );
-                }
-            } elseif ( $wpdb->update( $table, $data, [ 'id' => $id ], $formats, [ '%d' ] ) === false ) {
-                $errors[] = 'Opslaan in de database is mislukt.';
-            } else {
-                $notice = 'Inschrijving bijgewerkt.';
-                $entry  = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", $id ) );
-                $values = arrahma_row_to_array( $entry );
-            }
+        if ( ! $errors ) {
+            // Vanaf hier is het een gewone bewerking van de zojuist aangemaakte rij.
+            // Zo levert een herladen pagina geen tweede inschrijving op.
+            $notice = $nieuw ? 'Inschrijving toegevoegd. Er is geen e-mail verstuurd.' : 'Inschrijving bijgewerkt.';
+            $id     = $uitkomst['id'];
+            $nieuw  = false;
+            $entry  = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id = %d", $id ) );
+            $values = arrahma_row_to_array( $entry );
         }
     }
 
@@ -4642,7 +4677,17 @@ function arrahma_docenten_shortcode(): string {
 
         if ( ! empty( $_GET['beheer'] ) ) {
             $scherm = 'beheer';
-            arrahma_docenten_klassen( $basis, sanitize_key( wp_unslash( $_GET['slot'] ?? '' ) ) );
+            $onderdeel = sanitize_key( wp_unslash( $_GET['beheer'] ) );
+            $slot      = sanitize_key( wp_unslash( $_GET['slot'] ?? '' ) );
+            if ( $onderdeel === 'klassen' ) {
+                arrahma_docenten_klassen( $basis, $slot );
+            } elseif ( $onderdeel === 'leerlingen' ) {
+                arrahma_docenten_beheer_leerlingen( $basis, $slot );
+            } elseif ( $onderdeel === 'leerling' ) {
+                arrahma_docenten_beheer_leerling( $basis, absint( $_GET['id'] ?? 0 ) );
+            } else {
+                arrahma_docenten_beheer( $basis );
+            }
         } elseif ( $leerling ) {
             $scherm = 'leerling';
             arrahma_docenten_leerling( $basis, $leerling, $sleutel );
@@ -5003,6 +5048,9 @@ function arrahma_docenten_overzicht( string $basis, array $eenheden ): void {
             . '<div' . ( $n_open ? ' class="is-rood"' : '' ) . '><strong>' . $n_open . '</strong><span>niet ingevuld</span></div>'
             . '<div><strong>' . count( $items ) . '</strong><span>' . ( count( $items ) === 1 ? 'groep' : 'groepen' ) . '</span></div></div>';
     }
+    if ( arrahma_mag_beheer() ) {
+        $na .= '<a class="arr-knop arr-knop-licht-op-donker" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] ) ) . '">' . arrahma_icoon( 'lijst', 18 ) . 'Beheer</a>';
+    }
     if ( $bestuur ) {
         $na .= '<a class="arr-knop arr-knop-licht-op-donker" href="' . esc_url( arrahma_docenten_link( $basis, [ 'bestuur' => 1 ] ) ) . '">' . arrahma_icoon( 'kal', 18 ) . 'Maandoverzicht</a>';
     }
@@ -5343,14 +5391,16 @@ function arrahma_verwerk_beheer_post(): void {
     $actie = sanitize_key( wp_unslash( $_POST['arrahma_beheer_actie'] ) );
     $slot  = sanitize_key( wp_unslash( $_POST['slot'] ?? '' ) );
     $basis = get_permalink( get_queried_object_id() ) ?: arrahma_docenten_url();
-    $terug = arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot ] );
+    $naar  = sanitize_key( wp_unslash( $_POST['terug'] ?? '' ) ) === 'leerlingen' ? 'leerlingen' : 'klassen';
+    $van   = sanitize_key( wp_unslash( $_POST['van'] ?? '' ) ) === 'beheer' ? 'beheer' : '';
+    $terug = arrahma_docenten_link( $basis, [ 'beheer' => $naar, 'slot' => $slot, 'van' => $van ] );
     $nonce = sanitize_text_field( wp_unslash( $_POST['_arrahma_nonce'] ?? '' ) );
 
     if ( ! arrahma_mag_klassen( $slot ) ) {
         $melding = [ false, 'Je mag de klassen van deze groep niet beheren.' ];
     } elseif ( ! wp_verify_nonce( $nonce, 'arrahma_beheer_' . $slot ) ) {
         $melding = [ false, 'De pagina was verlopen. Probeer het opnieuw.' ];
-    } elseif ( ! in_array( $actie, [ 'klas_toevoegen', 'klas_hernoemen', 'klas_verwijderen', 'indeling_opslaan', 'indeling_bulk' ], true ) ) {
+    } elseif ( ! in_array( $actie, [ 'klas_toevoegen', 'klas_hernoemen', 'klas_verwijderen', 'indeling_opslaan', 'indeling_bulk', 'rooster_bulk' ], true ) ) {
         $melding = [ false, 'Onbekende actie.' ];
     } else {
         // Een coördinator mag alleen klassen van zijn eigen blok raken.
@@ -5374,18 +5424,24 @@ function arrahma_docenten_klassen( string $basis, string $slot ): void {
 
     $klassen    = arrahma_klassen_van_slot( $slot );
     $leerlingen = arrahma_leerlingen_van_slot( $slot );
-    $velden     = function ( string $actie ) use ( $slot ) {
+    $herkomst   = sanitize_key( wp_unslash( $_GET['van'] ?? '' ) ) === 'beheer' ? 'beheer' : '';
+    $velden     = function ( string $actie ) use ( $slot, $herkomst ) {
         return '<input type="hidden" name="arrahma_beheer_actie" value="' . esc_attr( $actie ) . '">'
             . '<input type="hidden" name="slot" value="' . esc_attr( $slot ) . '">'
+            . ( $herkomst !== '' ? '<input type="hidden" name="van" value="' . esc_attr( $herkomst ) . '">' : '' )
             . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_beheer_' . $slot ) ) . '">';
     };
 
+    // Het klassenscherm hangt onder de groep én onder Beheer; de terugknop volgt waar je vandaan kwam.
+    $van = sanitize_key( wp_unslash( $_GET['van'] ?? '' ) ) === 'beheer' ? 'beheer' : '';
     arrahma_docenten_kop( [
         'boven'       => arrahma_slot_doelgroep( $slot ),
         'titel'       => 'Klassen',
         'sub'         => arrahma_roster_label( $slot ) . ' · ' . count( $leerlingen ) . ' leerlingen',
-        'terug_url'   => arrahma_docenten_link( $basis, [ 'eenheid' => $slot ] ),
-        'terug_label' => 'Groep',
+        'terug_url'   => $van === 'beheer'
+            ? arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] )
+            : arrahma_docenten_link( $basis, [ 'eenheid' => $slot ] ),
+        'terug_label' => $van === 'beheer' ? 'Beheer' : 'Groep',
     ] );
 
     $sleutel_melding = 'arrahma_beheer_melding_' . get_current_user_id();
@@ -5542,6 +5598,547 @@ function arrahma_docenten_klassen_js(): void {
     })();
     </script>
     <?php
+}
+
+
+// ── Beheer: blokken, leerlingen en exports ───────────────────
+// Eén plek waar coördinatoren (en het bestuur) hun eigen blokken bijhouden: leerling toevoegen,
+// bewerken, verplaatsen of uitschrijven, klassen beheren en exporteren. Bankgegevens blijven hier
+// buiten beeld; die staan alleen in wp-admin.
+
+/** Mag dit account de beheerpagina openen? Coördinatoren en bestuur. */
+function arrahma_mag_beheer(): bool {
+    return arrahma_is_bestuur() || current_user_can( ARRAHMA_KLAS_CAP );
+}
+
+/** Blokken en lesgroepen die dit account mag beheren, in roostervolgorde: [ slot => label ]. */
+function arrahma_beheer_slots(): array {
+    $slots = arrahma_roster_labels();
+    if ( arrahma_is_bestuur() ) return $slots;
+    if ( ! current_user_can( ARRAHMA_KLAS_CAP ) ) return [];
+
+    $eigen = [];
+    foreach ( arrahma_docent_eenheden( get_current_user_id() ) as $eenheid ) {
+        $eigen[ $eenheid['slot'] ] = true;
+    }
+    return array_intersect_key( $slots, $eigen );
+}
+
+/** Velden die op /docenten bewerkt mogen worden: alles behalve de bankgegevens. */
+function arrahma_beheer_velden(): array {
+    return array_values( array_diff(
+        arrahma_editable_fields(),
+        [ 'rekeningnummer', 'naam_rekeninghouder', 'betaalwijze' ]
+    ) );
+}
+
+/** Mag dit account deze inschrijving beheren? Het bestuur ook als er nog geen groep gekozen is. */
+function arrahma_mag_leerling_beheren( $rij ): bool {
+    if ( ! $rij || ! arrahma_mag_beheer() ) return false;
+    if ( arrahma_is_bestuur() ) return true;
+    return isset( arrahma_beheer_slots()[ (string) ( $rij->rooster ?? '' ) ] );
+}
+
+/** Alle inschrijvingen van een blok, ook de uitgeschrevene — hier wordt immers de administratie gedaan. */
+function arrahma_beheer_leerlingen_van_slot( string $slot ): array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    return $wpdb->get_results( $wpdb->prepare(
+        "SELECT * FROM {$table} WHERE rooster = %s ORDER BY voornaam, achternaam",
+        $slot
+    ) );
+}
+
+/** Nette naam van een status, voor de badges op de beheerpagina. */
+function arrahma_status_label( string $status ): string {
+    $labels = [ 'nieuw' => 'Nieuw', 'verwerkt' => 'Verwerkt', 'afgewezen' => 'Afgewezen', 'uitgeschreven' => 'Uitgeschreven' ];
+    return $labels[ $status ] ?? ucfirst( $status );
+}
+
+/** Verborgen velden voor een beheerformulier van één leerling. */
+function arrahma_beheer_leerling_velden( int $id, string $actie ): string {
+    return '<input type="hidden" name="arrahma_leerling_actie" value="' . esc_attr( $actie ) . '">'
+        . '<input type="hidden" name="leerling" value="' . (int) $id . '">'
+        . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_leerling_' . $id ) ) . '">';
+}
+
+// ── Scherm: beheer-overzicht ─────────────────────────────────
+
+function arrahma_docenten_beheer( string $basis ): void {
+    if ( ! arrahma_mag_beheer() ) {
+        arrahma_docenten_kop( [ 'boven' => 'Beheer', 'titel' => 'Geen toegang', 'terug_url' => $basis, 'terug_label' => 'Groepen' ] );
+        arrahma_docenten_leeg( 'link', 'Beheer kan hier niet', 'Je account mag de inschrijvingen niet beheren. Vraag het bestuur om coördinatorrechten.', $basis, 'Naar mijn groepen' );
+        return;
+    }
+
+    $slots  = arrahma_beheer_slots();
+    $aantal = arrahma_actieve_aantallen_per_slot();
+
+    arrahma_docenten_kop( [
+        'boven'       => arrahma_is_bestuur() ? 'Bestuur' : 'Coördinator',
+        'titel'       => 'Beheer',
+        'sub'         => count( $slots ) . ' ' . ( count( $slots ) === 1 ? 'groep' : 'groepen' ) . ' · leerlingen, klassen en exports',
+        'terug_url'   => $basis,
+        'terug_label' => 'Groepen',
+    ] );
+    arrahma_docenten_beheer_melding();
+
+    echo '<div class="arr-inhoud">';
+
+    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Blokken en lesgroepen</h3>';
+    if ( ! $slots ) {
+        echo '<p class="arr-sub">Je account is nog aan geen enkel blok gekoppeld. Het bestuur doet dat in wp-admin, onder <em>Inschrijvingen → Klassen &amp; docenten</em>.</p>';
+    }
+    // Per doelgroep een tussenkop: met zestien groepen is één lange lijst niet te overzien.
+    $vorige = null;
+    foreach ( $slots as $slot => $label ) {
+        $doelgroep = arrahma_slot_doelgroep( $slot );
+        if ( $doelgroep !== $vorige ) {
+            echo '<h4 class="arr-tussenkop">' . esc_html( $doelgroep ) . '</h4>';
+            $vorige = $doelgroep;
+        }
+        $klassen = count( arrahma_klassen_van_slot( $slot ) );
+        echo '<div class="arr-klasrij"><span class="arr-lnaam"><b>' . esc_html( arrahma_roster_label( $slot ) ) . '</b>'
+            . '<span>' . (int) ( $aantal[ $slot ] ?? 0 ) . ' leerlingen · '
+            . ( $klassen ? (int) $klassen . ' ' . ( $klassen === 1 ? 'klas' : 'klassen' ) : 'geen klassen' ) . '</span></span>'
+            . '<span class="arr-rijknoppen">'
+            . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerlingen', 'slot' => $slot ] ) ) . '">Leerlingen</a>'
+            . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot, 'van' => 'beheer' ] ) ) . '">Klassen</a></span></div>';
+    }
+    if ( $slots ) {
+        echo '<p class="arr-klas-nieuw"><a class="arr-knop arr-knop-goud arr-knop-klein" href="'
+            . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => 0 ] ) ) . '">'
+            . arrahma_icoon( 'plus', 16 ) . 'Leerling toevoegen</a></p>';
+    }
+    echo '</section>';
+
+    arrahma_docenten_beheer_exports();
+    echo '</div>';
+}
+
+/** Kaart met de drie exports; alles beperkt tot de eigen blokken. */
+function arrahma_docenten_beheer_exports(): void {
+    $velden = '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_export' ) ) . '">';
+    $vandaag = arrahma_vandaag();
+    $van     = substr( $vandaag, 0, 4 ) . '-01-01';
+
+    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Exports</h3>'
+        . '<p class="arr-sub">CSV-bestanden met puntkomma\'s, te openen in Excel. Ze bevatten alleen de blokken die jij beheert'
+        . ( arrahma_is_bestuur() ? '' : ' en geen bankgegevens' ) . '.</p>';
+
+    echo '<form method="post" class="arr-klasrij"><span class="arr-lnaam"><b>Inschrijvingen</b><span>Gegevens van je leerlingen</span></span>'
+        . $velden . '<input type="hidden" name="arrahma_export_actie" value="inschrijvingen">'
+        . '<button type="submit" class="arr-knop arr-knop-rand arr-knop-klein">Download</button></form>';
+
+    echo '<form method="post" class="arr-klasrij"><span class="arr-lnaam"><b>Aanwezigheid</b><span>Per les, met wie het invulde</span></span>'
+        . $velden . '<input type="hidden" name="arrahma_export_actie" value="aanwezigheid">'
+        . '<label class="arr-sr" for="arr-exp-van">Vanaf</label><input id="arr-exp-van" type="date" name="van" value="' . esc_attr( $van ) . '">'
+        . '<label class="arr-sr" for="arr-exp-tot">Tot en met</label><input id="arr-exp-tot" type="date" name="tot" value="' . esc_attr( $vandaag ) . '">'
+        . '<button type="submit" class="arr-knop arr-knop-rand arr-knop-klein">Download</button></form>';
+
+    echo '<form method="post" class="arr-klasrij"><span class="arr-lnaam"><b>Notities</b><span>Alle notities bij je leerlingen</span></span>'
+        . $velden . '<input type="hidden" name="arrahma_export_actie" value="notities">'
+        . '<button type="submit" class="arr-knop arr-knop-rand arr-knop-klein">Download</button></form>';
+
+    echo '</section>';
+}
+
+/** Melding na een beheeractie; dezelfde transient als het klassenscherm. */
+function arrahma_docenten_beheer_melding(): void {
+    $sleutel = 'arrahma_beheer_melding_' . get_current_user_id();
+    $melding = get_transient( $sleutel );
+    if ( ! is_array( $melding ) ) return;
+    delete_transient( $sleutel );
+    echo '<div class="arr-melding' . ( $melding[0] ? ' is-ok' : '' ) . '" role="status">' . esc_html( $melding[1] ) . '</div>';
+}
+
+// ── Scherm: leerlingen van één blok ──────────────────────────
+
+function arrahma_docenten_beheer_leerlingen( string $basis, string $slot ): void {
+    $slots = arrahma_beheer_slots();
+    if ( ! isset( $slots[ $slot ] ) ) {
+        arrahma_docenten_kop( [ 'boven' => 'Beheer', 'titel' => 'Geen toegang', 'terug_url' => $basis, 'terug_label' => 'Groepen' ] );
+        arrahma_docenten_leeg( 'link', 'Deze groep kun je niet beheren', 'Deze groep bestaat niet, of je account is er niet aan gekoppeld.', arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] ), 'Naar beheer' );
+        return;
+    }
+
+    $rijen   = arrahma_beheer_leerlingen_van_slot( $slot );
+    $klassen = arrahma_klassen_van_slot( $slot );
+    $beheer  = arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] );
+
+    arrahma_docenten_kop( [
+        'boven'       => arrahma_slot_doelgroep( $slot ),
+        'titel'       => 'Leerlingen',
+        'sub'         => arrahma_roster_label( $slot ) . ' · ' . count( $rijen ) . ' ingeschreven',
+        'terug_url'   => $beheer,
+        'terug_label' => 'Beheer',
+    ] );
+    arrahma_docenten_beheer_melding();
+
+    echo '<div class="arr-inhoud"><section class="arr-kaart">';
+    echo '<div class="arr-klas-nieuw"><a class="arr-knop arr-knop-goud arr-knop-klein" href="'
+        . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => 0, 'slot' => $slot ] ) ) . '">'
+        . arrahma_icoon( 'plus', 16 ) . 'Leerling toevoegen</a>'
+        . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot ] ) ) . '">Klassen beheren</a></div>';
+
+    if ( ! $rijen ) {
+        echo '<p class="arr-sub">Nog geen inschrijvingen in deze groep.</p></section></div>';
+        return;
+    }
+
+    echo '<label class="arr-sr" for="arr-zoek">Zoek een leerling</label>'
+        . '<input type="search" id="arr-zoek" class="arr-zoek" placeholder="Zoeken op naam…" autocomplete="off">';
+
+    $velden = '<input type="hidden" name="arrahma_beheer_actie" value="rooster_bulk">'
+        . '<input type="hidden" name="slot" value="' . esc_attr( $slot ) . '">'
+        . '<input type="hidden" name="terug" value="leerlingen">'
+        . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_beheer_' . $slot ) ) . '">';
+
+    echo '<form method="post" id="arr-verplaats">' . $velden
+        . '<div class="arr-kies-balk"><label class="arr-kies-alles"><input type="checkbox" id="arr-lln-alles"> Alles selecteren</label>'
+        . '<span class="arr-sub" id="arr-lln-tel"></span></div><div id="arr-lln-lijst">';
+
+    foreach ( $rijen as $rij ) {
+        $naam   = trim( $rij->voornaam . ' ' . $rij->achternaam );
+        $klas   = $klassen[ (string) $rij->klas ] ?? '';
+        $uit    = (string) $rij->status === 'uitgeschreven' || (string) $rij->status === 'afgewezen';
+        $detail = array_filter( [ arrahma_niveau_label( (string) $rij->niveau ), $klas, $uit ? arrahma_status_label( (string) $rij->status ) : '' ] );
+        echo '<div class="arr-lrij' . ( $uit ? ' is-uit' : '' ) . '" data-naam="' . esc_attr( function_exists( 'mb_strtolower' ) ? mb_strtolower( $naam, 'UTF-8' ) : strtolower( $naam ) ) . '">'
+            . '<label class="arr-kies"><input type="checkbox" name="leerlingen[]" value="' . (int) $rij->id . '" aria-label="Selecteer ' . esc_attr( $naam ) . '"></label>'
+            . '<a class="arr-lnaam" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => (int) $rij->id ] ) ) . '">'
+            . '<b>' . esc_html( $naam ) . '</b><span>' . esc_html( implode( ' · ', $detail ) ) . '</span></a>'
+            . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => (int) $rij->id ] ) ) . '">Bewerken</a></div>';
+    }
+    echo '</div>';
+
+    $andere = array_diff_key( $slots, [ $slot => true ] );
+    echo '<div class="arr-bulk arr-klas-bulk" id="arr-lln-bulk" hidden role="region" aria-label="Meerdere leerlingen tegelijk">'
+        . '<div class="arr-bulk-kop"><strong id="arr-lln-bulk-tel">0 geselecteerd</strong>'
+        . '<button type="button" class="arr-bulk-wis" id="arr-lln-wis">Selectie wissen</button></div>'
+        . '<div class="arr-bulk-actie"><label class="arr-sr" for="arr-doel-slot">Verplaatsen naar</label>'
+        . '<select id="arr-doel-slot" name="doel"><option value="" selected>Verplaatsen naar…</option>';
+    foreach ( $andere as $sleutel => $label ) {
+        echo '<option value="' . esc_attr( $sleutel ) . '">' . esc_html( arrahma_slot_naam( $sleutel ) ) . '</option>';
+    }
+    echo '</select><button type="submit" class="arr-bulk-knop is-primair" id="arr-lln-doen" disabled>Verplaatsen</button>'
+        . '</div></div></form></section></div>';
+
+    arrahma_docenten_beheer_js();
+}
+
+/** Zoeken en selecteren in de leerlingenlijst; zonder JavaScript blijft alles zichtbaar en werkt het formulier. */
+function arrahma_docenten_beheer_js(): void {
+    ?>
+    <script>
+    (function () {
+      var lijst = document.getElementById('arr-lln-lijst');
+      var balk = document.getElementById('arr-lln-bulk');
+      if (!lijst || !balk) return;
+      var alles = document.getElementById('arr-lln-alles');
+      var tel = document.getElementById('arr-lln-tel');
+      var bulkTel = document.getElementById('arr-lln-bulk-tel');
+      var zoek = document.getElementById('arr-zoek');
+      var doel = document.getElementById('arr-doel-slot');
+      var doen = document.getElementById('arr-lln-doen');
+      var vakjes = Array.prototype.slice.call(lijst.querySelectorAll('input[type=checkbox]'));
+
+      function zichtbaar() { return vakjes.filter(function (v) { return !v.closest('.arr-lrij').hidden; }); }
+      function ververs() {
+        var zicht = zichtbaar();
+        var n = zicht.filter(function (v) { return v.checked; }).length;
+        balk.hidden = n === 0;
+        bulkTel.textContent = n + ' geselecteerd';
+        tel.textContent = n ? n + ' van ' + zicht.length + ' geselecteerd' : zicht.length + ' leerlingen';
+        alles.checked = n > 0 && n === zicht.length;
+        alles.indeterminate = n > 0 && n < zicht.length;
+        doen.disabled = !doel.value;
+      }
+
+      doel.addEventListener('change', ververs);
+      lijst.addEventListener('change', ververs);
+      alles.addEventListener('change', function () {
+        zichtbaar().forEach(function (v) { v.checked = alles.checked; });
+        ververs();
+      });
+      document.getElementById('arr-lln-wis').addEventListener('click', function () {
+        vakjes.forEach(function (v) { v.checked = false; });
+        ververs();
+      });
+      if (zoek) zoek.addEventListener('input', function () {
+        var q = zoek.value.trim().toLowerCase();
+        lijst.querySelectorAll('.arr-lrij').forEach(function (rij) {
+          var toon = q === '' || rij.getAttribute('data-naam').indexOf(q) !== -1;
+          rij.hidden = !toon;
+          if (!toon) rij.querySelector('input').checked = false;   // verborgen leerlingen niet stiekem meesturen
+        });
+        ververs();
+      });
+
+      ververs();
+    })();
+    </script>
+    <?php
+}
+
+// ── Scherm: één leerling toevoegen of bewerken ───────────────
+
+function arrahma_docenten_beheer_leerling( string $basis, int $id ): void {
+    $slots  = arrahma_beheer_slots();
+    $beheer = arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] );
+    $nieuw  = ( $id === 0 );
+    $rij    = $nieuw ? null : arrahma_haal_inschrijving( $id );
+
+    if ( ! arrahma_mag_beheer() || ( ! $nieuw && ! arrahma_mag_leerling_beheren( $rij ) ) ) {
+        arrahma_docenten_kop( [ 'boven' => 'Beheer', 'titel' => 'Geen toegang', 'terug_url' => $basis, 'terug_label' => 'Groepen' ] );
+        arrahma_docenten_leeg( 'link', 'Deze leerling kun je niet bewerken', 'De inschrijving bestaat niet, of hij hoort bij een groep die je niet beheert.', $beheer, 'Naar beheer' );
+        return;
+    }
+
+    // Na een mislukte opslag staan de ingevulde waarden en de fouten klaar in een transient.
+    $sleutel = 'arrahma_beheer_form_' . get_current_user_id();
+    $vorig   = get_transient( $sleutel );
+    if ( is_array( $vorig ) ) delete_transient( $sleutel );
+
+    $waarden = $nieuw ? arrahma_blank_entry_values() : arrahma_row_to_array( $rij );
+    if ( $nieuw ) {
+        $voorkeur = sanitize_key( wp_unslash( $_GET['slot'] ?? '' ) );
+        if ( isset( $slots[ $voorkeur ] ) ) $waarden['rooster'] = $voorkeur;
+    }
+    if ( is_array( $vorig ) && (int) ( $vorig['id'] ?? -1 ) === $id ) {
+        $waarden = array_merge( $waarden, (array) ( $vorig['waarden'] ?? [] ) );
+    }
+    $fouten = is_array( $vorig ) && (int) ( $vorig['id'] ?? -1 ) === $id ? (array) ( $vorig['fouten'] ?? [] ) : [];
+
+    $naam   = trim( (string) $waarden['voornaam'] . ' ' . (string) $waarden['achternaam'] );
+    $terug  = isset( $slots[ (string) $waarden['rooster'] ] )
+        ? arrahma_docenten_link( $basis, [ 'beheer' => 'leerlingen', 'slot' => (string) $waarden['rooster'] ] )
+        : $beheer;
+
+    arrahma_docenten_kop( [
+        'boven'       => 'Beheer',
+        'titel'       => $nieuw ? 'Nieuwe leerling' : ( $naam !== '' ? $naam : 'Leerling' ),
+        'sub'         => $nieuw ? 'Handmatig toevoegen — er gaat geen e-mail uit' : 'Inschrijving #' . $id,
+        'terug_url'   => $terug,
+        'terug_label' => isset( $slots[ (string) $waarden['rooster'] ] ) ? 'Leerlingen' : 'Beheer',
+    ] );
+    arrahma_docenten_beheer_melding();
+
+    if ( $fouten ) {
+        echo '<div class="arr-melding" role="alert"><strong>Niet opgeslagen:</strong> ' . esc_html( implode( ' ', $fouten ) ) . '</div>';
+    }
+
+    $v = function ( string $veld ) use ( $waarden ) { return esc_attr( (string) ( $waarden[ $veld ] ?? '' ) ); };
+
+    echo '<div class="arr-inhoud"><form method="post" class="arr-form">' . arrahma_beheer_leerling_velden( $id, 'opslaan' );
+
+    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Leerling</h3><div class="arr-velden">';
+    echo '<p class="arr-veld"><label for="arr-f-voornaam">Voornaam</label><input id="arr-f-voornaam" type="text" name="voornaam" value="' . $v( 'voornaam' ) . '" maxlength="100" required></p>';
+    echo '<p class="arr-veld"><label for="arr-f-achternaam">Achternaam</label><input id="arr-f-achternaam" type="text" name="achternaam" value="' . $v( 'achternaam' ) . '" maxlength="100" required></p>';
+    echo '<p class="arr-veld"><label for="arr-f-gebdat">Geboortedatum</label><input id="arr-f-gebdat" type="date" name="geboortedatum" value="' . $v( 'geboortedatum' ) . '"></p>';
+    echo '<p class="arr-veld"><label for="arr-f-doelgroep">Doelgroep</label><select id="arr-f-doelgroep" name="inschrijving_voor">';
+    foreach ( arrahma_category_labels() as $cat => $label ) {
+        $actief = in_array( $cat, arrahma_active_categories(), true );
+        if ( ! $actief && (string) $waarden['inschrijving_voor'] !== $cat ) continue;   // oude categorieën alleen tonen als ze gebruikt worden
+        echo '<option value="' . esc_attr( $cat ) . '"' . selected( (string) $waarden['inschrijving_voor'], $cat, false ) . '>' . esc_html( $label ) . '</option>';
+    }
+    echo '</select></p>';
+    echo '<p class="arr-veld"><label for="arr-f-niveau">Niveau</label><select id="arr-f-niveau" name="niveau"><option value="">— geen —</option>';
+    foreach ( arrahma_niveau_labels() as $sleutel => $label ) {
+        echo '<option value="' . esc_attr( $sleutel ) . '"' . selected( (string) $waarden['niveau'], $sleutel, false ) . '>' . esc_html( $label ) . '</option>';
+    }
+    echo '</select></p>';
+    echo '<p class="arr-veld"><label for="arr-f-rooster">Groep / lesmoment</label><select id="arr-f-rooster" name="rooster">';
+    $huidig = (string) $waarden['rooster'];
+    echo '<option value=""' . selected( $huidig, '', false ) . '>— nog geen groep —</option>';
+    foreach ( $slots as $sleutel => $label ) {
+        $bezet = arrahma_rooster_count( $sleutel, $id );
+        $cap   = arrahma_cap_for( $sleutel );
+        echo '<option value="' . esc_attr( $sleutel ) . '"' . selected( $huidig, $sleutel, false ) . '>'
+            . esc_html( arrahma_slot_naam( $sleutel ) . ' (' . $bezet . '/' . $cap . ')' ) . '</option>';
+    }
+    if ( $huidig !== '' && ! isset( $slots[ $huidig ] ) ) {
+        echo '<option value="' . esc_attr( $huidig ) . '" selected>' . esc_html( arrahma_roster_label( $huidig ) ) . '</option>';
+    }
+    echo '</select></p>';
+    echo '<p class="arr-veld"><label for="arr-f-status">Status</label><select id="arr-f-status" name="status">';
+    foreach ( arrahma_statussen() as $status ) {
+        echo '<option value="' . esc_attr( $status ) . '"' . selected( (string) $waarden['status'], $status, false ) . '>' . esc_html( arrahma_status_label( $status ) ) . '</option>';
+    }
+    echo '</select></p>';
+    echo '</div></section>';
+
+    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Contact</h3><div class="arr-velden">';
+    echo '<p class="arr-veld"><label for="arr-f-email">E-mailadres</label><input id="arr-f-email" type="email" name="email" value="' . $v( 'email' ) . '" maxlength="150" required></p>';
+    echo '<p class="arr-veld"><label for="arr-f-tel">Telefoon</label><input id="arr-f-tel" type="tel" name="telefoon" value="' . $v( 'telefoon' ) . '" maxlength="30"></p>';
+    echo '<p class="arr-veld"><label for="arr-f-adres">Adres</label><input id="arr-f-adres" type="text" name="adres" value="' . $v( 'adres' ) . '" maxlength="200"></p>';
+    echo '<p class="arr-veld"><label for="arr-f-postcode">Postcode</label><input id="arr-f-postcode" type="text" name="postcode" value="' . $v( 'postcode' ) . '" maxlength="10"></p>';
+    echo '<p class="arr-veld"><label for="arr-f-plaats">Woonplaats</label><input id="arr-f-plaats" type="text" name="woonplaats" value="' . $v( 'woonplaats' ) . '" maxlength="100"></p>';
+    echo '</div></section>';
+
+    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Contactpersoon</h3>'
+        . '<label class="arr-aan"><input type="checkbox" name="cp_anders" value="1"' . checked( ! empty( $waarden['cp_anders'] ), true, false ) . '> Iemand anders is het aanspreekpunt</label>'
+        . '<div class="arr-velden">'
+        . '<p class="arr-veld"><label for="arr-f-cpv">Voornaam</label><input id="arr-f-cpv" type="text" name="cp_voornaam" value="' . $v( 'cp_voornaam' ) . '" maxlength="100"></p>'
+        . '<p class="arr-veld"><label for="arr-f-cpa">Achternaam</label><input id="arr-f-cpa" type="text" name="cp_achternaam" value="' . $v( 'cp_achternaam' ) . '" maxlength="100"></p>'
+        . '<p class="arr-veld"><label for="arr-f-cpt">Telefoon</label><input id="arr-f-cpt" type="tel" name="cp_telefoon" value="' . $v( 'cp_telefoon' ) . '" maxlength="30"></p>'
+        . '</div></section>';
+
+    echo '<p class="arr-knoprij"><button type="submit" class="arr-knop arr-knop-goud">' . ( $nieuw ? 'Leerling toevoegen' : 'Wijzigingen opslaan' ) . '</button></p>';
+    echo '</form>';
+
+    if ( ! $nieuw ) {
+        $uit = (string) $waarden['status'] === 'uitgeschreven';
+        echo '<form method="post" class="arr-kaart"' . ( $uit ? '' : ' onsubmit="return confirm(\'Deze leerling uitschrijven? Hij verdwijnt uit de presentielijsten en de e-mails; de gegevens en de aanwezigheid blijven bewaard.\')"' ) . '>'
+            . arrahma_beheer_leerling_velden( $id, $uit ? 'terugzetten' : 'uitschrijven' )
+            . '<h3 class="arr-kaart-kop">' . ( $uit ? 'Weer inschrijven' : 'Uitschrijven' ) . '</h3>'
+            . '<p class="arr-sub">' . ( $uit
+                ? 'Deze leerling staat uitgeschreven en telt nergens meer mee. Je kunt dat terugdraaien.'
+                : 'De leerling verdwijnt uit de presentielijsten, de klassen en de e-mails. Gegevens, notities en aanwezigheid blijven bewaard; verwijderen kan alleen het bestuur in wp-admin.' ) . '</p>'
+            . '<p class="arr-knoprij"><button type="submit" class="arr-knop ' . ( $uit ? 'arr-knop-rand' : 'arr-knop-gevaar' ) . '">'
+            . ( $uit ? 'Weer inschrijven' : 'Uitschrijven' ) . '</button></p></form>';
+
+        echo '<p class="arr-sub"><a href="' . esc_url( arrahma_docenten_link( $basis, [ 'leerling' => $id ] ) ) . '">Aanwezigheid en notities van deze leerling &rarr;</a></p>';
+    }
+    echo '</div>';
+}
+
+// ── Verwerken: één leerling opslaan, uitschrijven of terugzetten ──
+
+add_action( 'template_redirect', 'arrahma_verwerk_beheer_leerling_post' );
+
+function arrahma_verwerk_beheer_leerling_post(): void {
+    if ( empty( $_POST['arrahma_leerling_actie'] ) || ! is_user_logged_in() ) return;
+
+    $actie = sanitize_key( wp_unslash( $_POST['arrahma_leerling_actie'] ) );
+    $id    = absint( $_POST['leerling'] ?? 0 );
+    $basis = get_permalink( get_queried_object_id() ) ?: arrahma_docenten_url();
+    $nonce = sanitize_text_field( wp_unslash( $_POST['_arrahma_nonce'] ?? '' ) );
+    $slots = arrahma_beheer_slots();
+    $rij   = $id ? arrahma_haal_inschrijving( $id ) : null;
+
+    // $naar: het id van het formulier waar we naartoe terugkeren, of -1 voor het beheeroverzicht.
+    // Een nieuwe leerling (id 0) hoort bij een fout terug naar zijn eigen, nog lege formulier.
+    $klaar = function ( array $melding, int $naar, string $slot = '' ) use ( $basis ) {
+        set_transient( 'arrahma_beheer_melding_' . get_current_user_id(), $melding, 60 );
+        wp_safe_redirect( arrahma_docenten_link( $basis, $naar >= 0
+            ? [ 'beheer' => 'leerling', 'id' => $naar, 'slot' => $slot ]
+            : [ 'beheer' => 'overzicht' ] ) );
+        exit;
+    };
+
+    if ( ! wp_verify_nonce( $nonce, 'arrahma_leerling_' . $id ) ) $klaar( [ false, 'De pagina was verlopen. Probeer het opnieuw.' ], $id );
+    if ( ! arrahma_mag_beheer() || ( $id > 0 && ! arrahma_mag_leerling_beheren( $rij ) ) ) {
+        $klaar( [ false, 'Je mag deze inschrijving niet beheren.' ], -1 );
+    }
+
+    if ( $actie === 'uitschrijven' || $actie === 'terugzetten' ) {
+        if ( ! $rij ) $klaar( [ false, 'Inschrijving niet gevonden.' ], -1 );
+        $uitkomst = arrahma_sla_inschrijving_op( $id, [ 'status' => $actie === 'uitschrijven' ? 'uitgeschreven' : 'verwerkt' ], [ 'status' ] );
+        $klaar( $uitkomst['fouten']
+            ? [ false, implode( ' ', $uitkomst['fouten'] ) ]
+            : [ true, $actie === 'uitschrijven' ? 'Leerling uitgeschreven.' : 'Leerling staat weer ingeschreven.' ], $id );
+    }
+
+    if ( $actie !== 'opslaan' ) $klaar( [ false, 'Onbekende actie.' ], $id );
+
+    $velden  = arrahma_beheer_velden();
+    $waarden = [];
+    foreach ( $velden as $veld ) {
+        $waarden[ $veld ] = ( $veld === 'cp_anders' )
+            ? ( ! empty( $_POST[ $veld ] ) ? 1 : 0 )
+            : trim( sanitize_text_field( wp_unslash( $_POST[ $veld ] ?? '' ) ) );
+    }
+
+    // Een coördinator mag alleen binnen zijn eigen blokken plaatsen; het bestuur mag ook "nog geen groep".
+    $doel = (string) $waarden['rooster'];
+    if ( $doel !== '' && ! isset( $slots[ $doel ] ) ) {
+        $klaar( [ false, 'Je mag geen leerlingen in die groep zetten.' ], $id );
+    }
+    if ( $doel === '' && ! arrahma_is_bestuur() ) {
+        $klaar( [ false, 'Kies een groep voor deze leerling.' ], $id );
+    }
+
+    $uitkomst = arrahma_sla_inschrijving_op( $id, $waarden, $velden );
+    if ( $uitkomst['fouten'] ) {
+        set_transient( 'arrahma_beheer_form_' . get_current_user_id(), [
+            'id'      => $id,
+            'waarden' => $waarden,
+            'fouten'  => $uitkomst['fouten'],
+        ], 120 );
+        $klaar( [ false, 'Niet bewaard.' ], $id, $doel );
+    }
+
+    $klaar( [ true, $id === 0 ? 'Leerling toegevoegd. Er is geen e-mail verstuurd.' : 'Wijzigingen opgeslagen.' ], $uitkomst['id'] );
+}
+
+// ── Verwerken: exports ───────────────────────────────────────
+
+add_action( 'template_redirect', 'arrahma_verwerk_beheer_export' );
+
+function arrahma_verwerk_beheer_export(): void {
+    if ( empty( $_POST['arrahma_export_actie'] ) || ! is_user_logged_in() || ! arrahma_mag_beheer() ) return;
+    if ( ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_arrahma_nonce'] ?? '' ) ), 'arrahma_export' ) ) return;
+
+    $slots = array_keys( arrahma_beheer_slots() );
+    if ( ! $slots ) return;
+
+    switch ( sanitize_key( wp_unslash( $_POST['arrahma_export_actie'] ) ) ) {
+        case 'inschrijvingen':
+            arrahma_export_inschrijvingen_csv( $slots );
+            exit;
+        case 'aanwezigheid':
+            $van = sanitize_text_field( wp_unslash( $_POST['van'] ?? '' ) );
+            $tot = sanitize_text_field( wp_unslash( $_POST['tot'] ?? '' ) );
+            if ( ! arrahma_geldige_datum( $van ) || ! arrahma_geldige_datum( $tot ) ) { $van = ''; $tot = ''; }
+            if ( $van !== '' && $van > $tot ) [ $van, $tot ] = [ $tot, $van ];
+            arrahma_export_aanwezigheid_csv( $van, $tot, $slots );
+            exit;
+        case 'notities':
+            arrahma_export_notities_csv( $slots );
+            exit;
+    }
+}
+
+/** Inschrijvingen van de eigen blokken, zonder bankgegevens — die blijven in wp-admin. */
+function arrahma_export_inschrijvingen_csv( array $slots ): void {
+    global $wpdb;
+    $table  = $wpdb->prefix . ARRAHMA_TABLE;
+    $in     = implode( ',', array_fill( 0, count( $slots ), '%s' ) );
+    $rijen  = $wpdb->get_results( $wpdb->prepare(
+        "SELECT * FROM {$table} WHERE rooster IN ({$in}) ORDER BY rooster, voornaam, achternaam", $slots
+    ), ARRAY_A );
+    $cats   = arrahma_category_labels();
+
+    $out = arrahma_csv_start( 'inschrijvingen' );
+    fputcsv( $out, [
+        'ID', 'Doelgroep', 'Voornaam', 'Achternaam', 'Geboortedatum', 'Telefoon', 'E-mailadres',
+        'Adres', 'Postcode', 'Woonplaats', 'Niveau', 'Groep', 'Klas', 'Status', 'Datum inschrijving',
+        'Contactpersoon anders', 'Voornaam CP', 'Achternaam CP', 'Telefoon CP',
+    ], ';' );
+    foreach ( $rijen as $r ) {
+        fputcsv( $out, [
+            $r['id'],
+            $cats[ $r['inschrijving_voor'] ] ?? $r['inschrijving_voor'],
+            $r['voornaam'],
+            $r['achternaam'],
+            $r['geboortedatum'] ?? '',
+            $r['telefoon'],
+            $r['email'],
+            $r['adres'],
+            $r['postcode'],
+            $r['woonplaats'],
+            arrahma_niveau_label( (string) $r['niveau'] ),
+            arrahma_roster_label( (string) $r['rooster'] ),
+            arrahma_klassen_van_slot( (string) $r['rooster'] )[ (string) $r['klas'] ] ?? '',
+            arrahma_status_label( (string) $r['status'] ),
+            $r['datum_inschrijving'],
+            $r['cp_anders'] ? 'Ja' : 'Nee',
+            $r['cp_voornaam'] ?? '',
+            $r['cp_achternaam'] ?? '',
+            $r['cp_telefoon'] ?? '',
+        ], ';' );
+    }
+    fclose( $out );
 }
 
 // ── Scherm: kalender per groep ───────────────────────────────
@@ -5939,6 +6536,7 @@ function arrahma_docenten_iconen(): string {
         . '<symbol id="arr-i-afwezig" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></symbol>'
         . '<symbol id="arr-i-links" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>'
         . '<symbol id="arr-i-rechts" viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>'
+        . '<symbol id="arr-i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>'
         . '<symbol id="arr-i-lijst" viewBox="0 0 24 24"><path d="M9 7h11M9 12h11M9 17h11" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="4.5" cy="7" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="17" r="1.4" fill="currentColor"/></symbol>'
         . '<symbol id="arr-i-kal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 10h17M8 3v4M16 3v4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></symbol>'
         . '<symbol id="arr-i-tel" viewBox="0 0 24 24"><path d="M6.6 3.8l2.6-.4 1.6 4.2-1.9 1.4a11 11 0 005.5 5.5l1.4-1.9 4.2 1.6-.4 2.6a2 2 0 01-2.1 1.7A15.6 15.6 0 014.9 5.9a2 2 0 011.7-2.1z" fill="currentColor"/></symbol>'
@@ -6161,6 +6759,29 @@ function arrahma_docenten_css(): string {
 .arr-doc button.arr-bulk-knop.is-primair:disabled{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2);color:#cfd6d8}
 .arr-doc #arr-klas-filters{padding:0 0 8px}
 
+/* Beheer: leerlingenlijst en formulier */
+.arr-doc .arr-tussenkop{margin:14px 0 2px;font-size:.78rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--leisteen)}
+.arr-doc .arr-tussenkop:first-of-type{margin-top:4px}
+.arr-doc .arr-rijknoppen{display:flex;gap:8px;flex-wrap:wrap;flex:1 1 100%}
+.arr-doc .arr-rijknoppen .arr-knop{flex:1;min-width:120px}
+/* Op een telefoon de naam op een eigen regel; anders knijpen de knoppen hem plat. */
+.arr-doc .arr-klasrij>.arr-lnaam{flex:1 1 100%}
+.arr-doc .arr-zoek{width:100%;font:inherit;min-height:44px;padding:0 16px;border:1.5px solid #d5dadb;border-radius:50px;background:#fff;color:var(--inkt)}
+.arr-doc .arr-zoek:focus-visible{outline:3px solid rgba(219,159,48,.5);outline-offset:2px}
+.arr-doc a.arr-lnaam{text-decoration:none;color:inherit}
+.arr-doc .arr-lrij.is-uit .arr-lnaam b{color:var(--muted);text-decoration:line-through}
+.arr-doc .arr-velden{display:grid;gap:10px}
+.arr-doc .arr-veld{display:grid;gap:4px;margin:0}
+.arr-doc .arr-veld label{font-size:.76rem;font-weight:800;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
+.arr-doc .arr-veld input,.arr-doc .arr-veld select{font:inherit;min-height:44px;padding:0 14px;border:1.5px solid #d5dadb;border-radius:14px;background:#fff;color:var(--inkt);width:100%}
+.arr-doc .arr-veld input:focus-visible,.arr-doc .arr-veld select:focus-visible{outline:3px solid rgba(219,159,48,.5);outline-offset:2px}
+.arr-doc .arr-aan{display:flex;align-items:center;gap:10px;font-size:.9rem;min-height:44px}
+.arr-doc .arr-aan input{width:20px;height:20px}
+.arr-doc .arr-knoprij{display:flex;gap:10px;flex-wrap:wrap;margin:0}
+.arr-doc .arr-knoprij .arr-knop{flex:1;min-width:180px}
+.arr-doc .arr-form{display:grid;gap:12px;margin:0}
+.arr-doc .arr-klasrij input[type=date]{font:inherit;min-height:44px;padding:0 12px;border:1.5px solid #d5dadb;border-radius:14px;background:#fff;color:var(--inkt)}
+
 /* Kalender */
 .arr-doc .arr-maand{background:var(--vlak);margin:14px 12px 0;border-radius:22px;padding:14px 10px 12px;border:1px solid var(--lijn)}
 .arr-doc .arr-maand-kop{display:flex;justify-content:space-between;align-items:center;padding:0 4px 10px}
@@ -6288,6 +6909,11 @@ function arrahma_docenten_css(): string {
   .arr-doc .arr-kop-na .arr-datumnav{flex:1 1 300px;min-width:280px;max-width:420px}
   .arr-doc .arr-kop-na .arr-acties{width:340px}
   .arr-doc .arr-inhoud{padding:24px 16px}
+  .arr-doc .arr-velden{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
+  .arr-doc .arr-klasrij>.arr-lnaam{flex:1 1 auto}
+  .arr-doc .arr-rijknoppen{flex:0 0 auto}
+  .arr-doc .arr-rijknoppen .arr-knop{flex:0 0 auto}
+  .arr-doc .arr-knoprij .arr-knop{flex:none;min-width:220px}
 
   .arr-doc .arr-kop-na .arr-samenvatting{flex:1 1 380px;max-width:520px;width:auto}
   .arr-doc .arr-filters{padding:20px 16px 12px}
@@ -6416,6 +7042,33 @@ function arrahma_klassen_actie( string $actie ): array {
                 $gedaan++;
             }
             return [ true, $gedaan . ' leerling' . ( $gedaan === 1 ? '' : 'en' ) . ( $doel !== '' ? ' in ' . $geldig[ $doel ] . ' gezet.' : ' uit de klas gehaald.' ) ];
+
+        case 'rooster_bulk':
+            // Leerlingen in één keer naar een ander blok; alleen tussen blokken die deze gebruiker beheert.
+            $slot    = $post( 'slot' );
+            $doel    = sanitize_key( wp_unslash( $_POST['doel'] ?? '' ) );
+            $mag     = arrahma_beheer_slots();
+            if ( ! isset( $mag[ $slot ] ) ) return [ false, 'Je mag deze groep niet beheren.' ];
+            if ( $doel === '' ) return [ false, 'Kies eerst een groep.' ];
+            if ( ! isset( $mag[ $doel ] ) ) return [ false, 'Je mag geen leerlingen in die groep zetten.' ];
+            if ( $doel === $slot ) return [ false, 'Dat is dezelfde groep.' ];
+
+            $ids = array_filter( array_map( 'absint', (array) ( $_POST['leerlingen'] ?? [] ) ) );
+            if ( ! $ids ) return [ false, 'Selecteer eerst leerlingen.' ];
+
+            $in_slot = array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT id FROM {$table} WHERE rooster = %s", $slot ) ) );
+            $ruimte  = arrahma_cap_for( $doel ) - arrahma_rooster_count( $doel );
+            $gedaan  = 0;
+            foreach ( $ids as $id ) {
+                if ( ! in_array( (int) $id, $in_slot, true ) ) continue;
+                if ( $gedaan >= $ruimte ) {
+                    return [ false, $gedaan . ' verplaatst; daarna zat ' . arrahma_roster_label( $doel ) . ' vol.' ];
+                }
+                // De klas hoort bij het oude blok en gaat dus niet mee.
+                $wpdb->update( $table, [ 'rooster' => $doel, 'klas' => '' ], [ 'id' => (int) $id ], [ '%s', '%s' ], [ '%d' ] );
+                $gedaan++;
+            }
+            return [ true, $gedaan . ' leerling' . ( $gedaan === 1 ? '' : 'en' ) . ' verplaatst naar ' . arrahma_roster_label( $doel ) . '.' ];
 
         case 'vakantie_toevoegen':
             $n   = $naam( 'naam' );
@@ -6768,11 +7421,17 @@ function arrahma_csv_start( string $naam ) {
     return $out;
 }
 
-function arrahma_export_aanwezigheid_csv( string $van, string $tot ): void {
+function arrahma_export_aanwezigheid_csv( string $van, string $tot, array $slots = [] ): void {
     global $wpdb;
     $a     = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
     $i     = $wpdb->prefix . ARRAHMA_TABLE;
-    $where = $van !== '' ? $wpdb->prepare( 'WHERE a.lesdatum BETWEEN %s AND %s', $van, $tot ) : '';
+    $delen = [];
+    if ( $van !== '' ) $delen[] = $wpdb->prepare( 'a.lesdatum BETWEEN %s AND %s', $van, $tot );
+    if ( $slots ) {
+        $in      = implode( ',', array_fill( 0, count( $slots ), '%s' ) );
+        $delen[] = $wpdb->prepare( "a.rooster IN ({$in})", $slots );
+    }
+    $where = $delen ? 'WHERE ' . implode( ' AND ', $delen ) : '';
     $rows  = $wpdb->get_results(
         "SELECT a.*, i.voornaam, i.achternaam, i.inschrijving_voor, i.klas, i.rooster AS rooster_nu
          FROM {$a} a LEFT JOIN {$i} i ON i.id = a.inschrijving_id {$where}
@@ -6800,13 +7459,18 @@ function arrahma_export_aanwezigheid_csv( string $van, string $tot ): void {
     fclose( $out );
 }
 
-function arrahma_export_notities_csv(): void {
+function arrahma_export_notities_csv( array $slots = [] ): void {
     global $wpdb;
-    $n    = $wpdb->prefix . ARRAHMA_NOTITIE_TABLE;
-    $i    = $wpdb->prefix . ARRAHMA_TABLE;
+    $n     = $wpdb->prefix . ARRAHMA_NOTITIE_TABLE;
+    $i     = $wpdb->prefix . ARRAHMA_TABLE;
+    $where = '';
+    if ( $slots ) {
+        $in    = implode( ',', array_fill( 0, count( $slots ), '%s' ) );
+        $where = $wpdb->prepare( "WHERE i.rooster IN ({$in})", $slots );
+    }
     $rows = $wpdb->get_results(
         "SELECT n.*, i.voornaam, i.achternaam, i.rooster FROM {$n} n LEFT JOIN {$i} i ON i.id = n.inschrijving_id
-         ORDER BY n.aangemaakt_op"
+         {$where} ORDER BY n.aangemaakt_op"
     );
 
     $out = arrahma_csv_start( 'notities' );
