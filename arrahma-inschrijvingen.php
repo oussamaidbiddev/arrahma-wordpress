@@ -5685,10 +5685,21 @@ function arrahma_docenten_beheer( string $basis ): void {
 
     echo '<div class="arr-inhoud">';
 
-    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Blokken en lesgroepen</h3>';
+    if ( $slots ) {
+        // De enige actie die niet bij één blok hoort, en meteen de meest gebruikte: bovenaan, in het goud.
+        echo '<a class="arr-hoofdactie" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => 0 ] ) ) . '">'
+            . '<span class="arr-hoofdactie-icoon">' . arrahma_icoon( 'plus', 20 ) . '</span>'
+            . '<span class="arr-hoofdactie-tekst"><b>Leerling toevoegen</b><span>Handmatig invoeren — er gaat geen e-mail uit</span></span>'
+            . arrahma_icoon( 'rechts', 18 ) . '</a>';
+    }
+
+    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Groepen</h3>';
     if ( ! $slots ) {
         echo '<p class="arr-sub">Je account is nog aan geen enkel blok gekoppeld. Het bestuur doet dat in wp-admin, onder <em>Inschrijvingen → Klassen &amp; docenten</em>.</p>';
+    } else {
+        echo '<p class="arr-sub">Tik een groep aan voor de leerlingen; met <em>Klassen</em> verdeel je dezelfde groep over klassen.</p>';
     }
+
     // Per doelgroep een tussenkop: met zestien groepen is één lange lijst niet te overzien.
     $vorige = null;
     foreach ( $slots as $slot => $label ) {
@@ -5698,17 +5709,14 @@ function arrahma_docenten_beheer( string $basis ): void {
             $vorige = $doelgroep;
         }
         $klassen = count( arrahma_klassen_van_slot( $slot ) );
-        echo '<div class="arr-klasrij"><span class="arr-lnaam"><b>' . esc_html( arrahma_roster_label( $slot ) ) . '</b>'
-            . '<span>' . (int) ( $aantal[ $slot ] ?? 0 ) . ' leerlingen · '
-            . ( $klassen ? (int) $klassen . ' ' . ( $klassen === 1 ? 'klas' : 'klassen' ) : 'geen klassen' ) . '</span></span>'
-            . '<span class="arr-rijknoppen">'
-            . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerlingen', 'slot' => $slot ] ) ) . '">Leerlingen</a>'
-            . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot, 'van' => 'beheer' ] ) ) . '">Klassen</a></span></div>';
-    }
-    if ( $slots ) {
-        echo '<p class="arr-klas-nieuw"><a class="arr-knop arr-knop-goud arr-knop-klein" href="'
-            . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => 0 ] ) ) . '">'
-            . arrahma_icoon( 'plus', 16 ) . 'Leerling toevoegen</a></p>';
+        $lln     = (int) ( $aantal[ $slot ] ?? 0 );
+        echo '<div class="arr-navrij">'
+            . '<a class="arr-nav" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerlingen', 'slot' => $slot ] ) ) . '">'
+            . '<span class="arr-nav-tekst"><b>' . esc_html( arrahma_roster_label( $slot ) ) . '</b>'
+            . '<span>' . $lln . ' ' . ( $lln === 1 ? 'leerling' : 'leerlingen' )
+            . ( $klassen ? ' · ' . $klassen . ' ' . ( $klassen === 1 ? 'klas' : 'klassen' ) : '' ) . '</span></span></a>'
+            . '<a class="arr-stil" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot, 'van' => 'beheer' ] ) ) . '">'
+            . 'Klassen<span class="arr-sr"> van ' . esc_attr( arrahma_roster_label( $slot ) ) . '</span></a></div>';
     }
     echo '</section>';
 
@@ -5716,31 +5724,30 @@ function arrahma_docenten_beheer( string $basis ): void {
     echo '</div>';
 }
 
-/** Kaart met de drie exports; alles beperkt tot de eigen blokken. */
+/** Exports, ingeklapt: je hebt ze zelden nodig en ze zijn alle drie één tik. */
 function arrahma_docenten_beheer_exports(): void {
-    $velden = '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_export' ) ) . '">';
+    $velden  = '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_export' ) ) . '">';
     $vandaag = arrahma_vandaag();
     $van     = substr( $vandaag, 0, 4 ) . '-01-01';
+    $rij     = function ( string $titel, string $uitleg, string $actie, string $extra = '' ) use ( $velden ) {
+        return '<form method="post" class="arr-exportrij">' . $velden
+            . '<input type="hidden" name="arrahma_export_actie" value="' . esc_attr( $actie ) . '">'
+            . '<div class="arr-nav-tekst"><b>' . esc_html( $titel ) . '</b><span>' . esc_html( $uitleg ) . '</span></div>'
+            . $extra
+            . '<button type="submit" class="arr-stil">Download</button></form>';
+    };
 
-    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Exports</h3>'
-        . '<p class="arr-sub">CSV-bestanden met puntkomma\'s, te openen in Excel. Ze bevatten alleen de blokken die jij beheert'
-        . ( arrahma_is_bestuur() ? '' : ' en geen bankgegevens' ) . '.</p>';
+    $periode = '<div class="arr-velden arr-periode">'
+        . '<p class="arr-veld"><label for="arr-exp-van">Vanaf</label><input id="arr-exp-van" type="date" name="van" value="' . esc_attr( $van ) . '"></p>'
+        . '<p class="arr-veld"><label for="arr-exp-tot">Tot en met</label><input id="arr-exp-tot" type="date" name="tot" value="' . esc_attr( $vandaag ) . '"></p></div>';
 
-    echo '<form method="post" class="arr-klasrij"><span class="arr-lnaam"><b>Inschrijvingen</b><span>Gegevens van je leerlingen</span></span>'
-        . $velden . '<input type="hidden" name="arrahma_export_actie" value="inschrijvingen">'
-        . '<button type="submit" class="arr-knop arr-knop-rand arr-knop-klein">Download</button></form>';
-
-    echo '<form method="post" class="arr-klasrij"><span class="arr-lnaam"><b>Aanwezigheid</b><span>Per les, met wie het invulde</span></span>'
-        . $velden . '<input type="hidden" name="arrahma_export_actie" value="aanwezigheid">'
-        . '<label class="arr-sr" for="arr-exp-van">Vanaf</label><input id="arr-exp-van" type="date" name="van" value="' . esc_attr( $van ) . '">'
-        . '<label class="arr-sr" for="arr-exp-tot">Tot en met</label><input id="arr-exp-tot" type="date" name="tot" value="' . esc_attr( $vandaag ) . '">'
-        . '<button type="submit" class="arr-knop arr-knop-rand arr-knop-klein">Download</button></form>';
-
-    echo '<form method="post" class="arr-klasrij"><span class="arr-lnaam"><b>Notities</b><span>Alle notities bij je leerlingen</span></span>'
-        . $velden . '<input type="hidden" name="arrahma_export_actie" value="notities">'
-        . '<button type="submit" class="arr-knop arr-knop-rand arr-knop-klein">Download</button></form>';
-
-    echo '</section>';
+    echo '<details class="arr-kaart arr-vouw"><summary><span class="arr-kaart-kop">Exports</span>'
+        . '<span class="arr-sub">CSV voor Excel · alleen jouw groepen' . ( arrahma_is_bestuur() ? '' : ', zonder bankgegevens' ) . '</span>'
+        . arrahma_icoon( 'rechts', 16 ) . '</summary><div class="arr-vouw-inhoud">';
+    echo $rij( 'Inschrijvingen', 'Gegevens van je leerlingen', 'inschrijvingen' );
+    echo $rij( 'Aanwezigheid', 'Per les, met wie het invulde', 'aanwezigheid', $periode );
+    echo $rij( 'Notities', 'Alle notities bij je leerlingen', 'notities' );
+    echo '</div></details>';
 }
 
 /** Melding na een beheeractie; dezelfde transient als het klassenscherm. */
@@ -5775,17 +5782,20 @@ function arrahma_docenten_beheer_leerlingen( string $basis, string $slot ): void
     ] );
     arrahma_docenten_beheer_melding();
 
-    echo '<div class="arr-inhoud"><section class="arr-kaart">';
-    echo '<div class="arr-klas-nieuw"><a class="arr-knop arr-knop-goud arr-knop-klein" href="'
-        . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => 0, 'slot' => $slot ] ) ) . '">'
-        . arrahma_icoon( 'plus', 16 ) . 'Leerling toevoegen</a>'
-        . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot ] ) ) . '">Klassen beheren</a></div>';
+    echo '<div class="arr-inhoud">';
+    echo '<a class="arr-hoofdactie" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => 0, 'slot' => $slot ] ) ) . '">'
+        . '<span class="arr-hoofdactie-icoon">' . arrahma_icoon( 'plus', 20 ) . '</span>'
+        . '<span class="arr-hoofdactie-tekst"><b>Leerling toevoegen</b><span>In ' . esc_html( arrahma_roster_label( $slot ) ) . '</span></span>'
+        . arrahma_icoon( 'rechts', 18 ) . '</a>';
 
+    echo '<section class="arr-kaart">';
     if ( ! $rijen ) {
         echo '<p class="arr-sub">Nog geen inschrijvingen in deze groep.</p></section></div>';
         return;
     }
 
+    echo '<div class="arr-kaart-top"><h3 class="arr-kaart-kop">Leerlingen</h3>'
+        . '<a class="arr-stil" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'klassen', 'slot' => $slot, 'van' => 'beheer' ] ) ) . '">Klassen beheren</a></div>';
     echo '<label class="arr-sr" for="arr-zoek">Zoek een leerling</label>'
         . '<input type="search" id="arr-zoek" class="arr-zoek" placeholder="Zoeken op naam…" autocomplete="off">';
 
@@ -5801,13 +5811,15 @@ function arrahma_docenten_beheer_leerlingen( string $basis, string $slot ): void
     foreach ( $rijen as $rij ) {
         $naam   = trim( $rij->voornaam . ' ' . $rij->achternaam );
         $klas   = $klassen[ (string) $rij->klas ] ?? '';
-        $uit    = (string) $rij->status === 'uitgeschreven' || (string) $rij->status === 'afgewezen';
-        $detail = array_filter( [ arrahma_niveau_label( (string) $rij->niveau ), $klas, $uit ? arrahma_status_label( (string) $rij->status ) : '' ] );
+        $uit    = in_array( (string) $rij->status, [ 'uitgeschreven', 'afgewezen' ], true );
+        $detail = array_filter( [ (string) $rij->niveau !== '' ? arrahma_niveau_label( (string) $rij->niveau ) : '', $klas ] );
+        // De hele regel is de knop "bewerken"; een losse knop per leerling maakt de lijst onrustig.
         echo '<div class="arr-lrij' . ( $uit ? ' is-uit' : '' ) . '" data-naam="' . esc_attr( function_exists( 'mb_strtolower' ) ? mb_strtolower( $naam, 'UTF-8' ) : strtolower( $naam ) ) . '">'
             . '<label class="arr-kies"><input type="checkbox" name="leerlingen[]" value="' . (int) $rij->id . '" aria-label="Selecteer ' . esc_attr( $naam ) . '"></label>'
-            . '<a class="arr-lnaam" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => (int) $rij->id ] ) ) . '">'
-            . '<b>' . esc_html( $naam ) . '</b><span>' . esc_html( implode( ' · ', $detail ) ) . '</span></a>'
-            . '<a class="arr-knop arr-knop-rand arr-knop-klein" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => (int) $rij->id ] ) ) . '">Bewerken</a></div>';
+            . '<a class="arr-nav" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'leerling', 'id' => (int) $rij->id ] ) ) . '">'
+            . '<span class="arr-nav-tekst"><b>' . esc_html( $naam ) . '</b><span>' . esc_html( implode( ' · ', $detail ) ) . '</span></span>'
+            . ( $uit ? '<span class="arr-badge">' . esc_html( arrahma_status_label( (string) $rij->status ) ) . '</span>' : '' )
+            . arrahma_icoon( 'rechts', 18 ) . '</a></div>';
     }
     echo '</div>';
 
@@ -5983,21 +5995,24 @@ function arrahma_docenten_beheer_leerling( string $basis, int $id ): void {
         . '<p class="arr-veld"><label for="arr-f-cpt">Telefoon</label><input id="arr-f-cpt" type="tel" name="cp_telefoon" value="' . $v( 'cp_telefoon' ) . '" maxlength="30"></p>'
         . '</div></section>';
 
-    echo '<p class="arr-knoprij"><button type="submit" class="arr-knop arr-knop-goud">' . ( $nieuw ? 'Leerling toevoegen' : 'Wijzigingen opslaan' ) . '</button></p>';
+    // Vaste balk onderaan: op een telefoon is het formulier langer dan het scherm.
+    echo '<div class="arr-opslaanbalk"><span class="arr-sub">' . ( $nieuw ? 'Nieuwe inschrijving' : 'Inschrijving #' . $id ) . '</span>'
+        . '<button type="submit" class="arr-knop arr-knop-goud">' . ( $nieuw ? 'Leerling toevoegen' : 'Opslaan' ) . '</button></div>';
     echo '</form>';
 
     if ( ! $nieuw ) {
-        $uit = (string) $waarden['status'] === 'uitgeschreven';
-        echo '<form method="post" class="arr-kaart"' . ( $uit ? '' : ' onsubmit="return confirm(\'Deze leerling uitschrijven? Hij verdwijnt uit de presentielijsten en de e-mails; de gegevens en de aanwezigheid blijven bewaard.\')"' ) . '>'
-            . arrahma_beheer_leerling_velden( $id, $uit ? 'terugzetten' : 'uitschrijven' )
-            . '<h3 class="arr-kaart-kop">' . ( $uit ? 'Weer inschrijven' : 'Uitschrijven' ) . '</h3>'
-            . '<p class="arr-sub">' . ( $uit
-                ? 'Deze leerling staat uitgeschreven en telt nergens meer mee. Je kunt dat terugdraaien.'
-                : 'De leerling verdwijnt uit de presentielijsten, de klassen en de e-mails. Gegevens, notities en aanwezigheid blijven bewaard; verwijderen kan alleen het bestuur in wp-admin.' ) . '</p>'
-            . '<p class="arr-knoprij"><button type="submit" class="arr-knop ' . ( $uit ? 'arr-knop-rand' : 'arr-knop-gevaar' ) . '">'
-            . ( $uit ? 'Weer inschrijven' : 'Uitschrijven' ) . '</button></p></form>';
+        echo '<a class="arr-navrij arr-nav-los" href="' . esc_url( arrahma_docenten_link( $basis, [ 'leerling' => $id ] ) ) . '">'
+            . '<span class="arr-nav-tekst"><b>Aanwezigheid en notities</b><span>De leerlingpagina van ' . esc_html( $naam !== '' ? $naam : 'deze leerling' ) . '</span></span>'
+            . arrahma_icoon( 'rechts', 18 ) . '</a>';
 
-        echo '<p class="arr-sub"><a href="' . esc_url( arrahma_docenten_link( $basis, [ 'leerling' => $id ] ) ) . '">Aanwezigheid en notities van deze leerling &rarr;</a></p>';
+        $uit = (string) $waarden['status'] === 'uitgeschreven';
+        echo '<form method="post" class="arr-afsluiter"' . ( $uit ? '' : ' onsubmit="return confirm(\'Deze leerling uitschrijven? Hij verdwijnt uit de presentielijsten en de e-mails; de gegevens en de aanwezigheid blijven bewaard.\')"' ) . '>'
+            . arrahma_beheer_leerling_velden( $id, $uit ? 'terugzetten' : 'uitschrijven' )
+            . '<p class="arr-sub">' . ( $uit
+                ? 'Deze leerling staat uitgeschreven en telt nergens meer mee.'
+                : 'Uitschrijven haalt de leerling uit de presentielijsten, de klassen en de e-mails. Gegevens, notities en aanwezigheid blijven bewaard; definitief verwijderen doet het bestuur in wp-admin.' ) . '</p>'
+            . '<button type="submit" class="arr-stil' . ( $uit ? '' : ' is-gevaar' ) . '">'
+            . ( $uit ? 'Weer inschrijven' : 'Leerling uitschrijven' ) . '</button></form>';
     }
     echo '</div>';
 }
@@ -6759,13 +6774,57 @@ function arrahma_docenten_css(): string {
 .arr-doc button.arr-bulk-knop.is-primair:disabled{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2);color:#cfd6d8}
 .arr-doc #arr-klas-filters{padding:0 0 8px}
 
-/* Beheer: leerlingenlijst en formulier */
-.arr-doc .arr-tussenkop{margin:14px 0 2px;font-size:.78rem;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--leisteen)}
+/* Beheer: overzicht, leerlingenlijst en formulier */
+.arr-doc .arr-tussenkop{margin:16px 0 2px;font-size:.72rem;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--goud-diep)}
 .arr-doc .arr-tussenkop:first-of-type{margin-top:4px}
-.arr-doc .arr-rijknoppen{display:flex;gap:8px;flex-wrap:wrap;flex:1 1 100%}
-.arr-doc .arr-rijknoppen .arr-knop{flex:1;min-width:120px}
-/* Op een telefoon de naam op een eigen regel; anders knijpen de knoppen hem plat. */
-.arr-doc .arr-klasrij>.arr-lnaam{flex:1 1 100%}
+
+/* Eén tikbare regel met een pijl, in plaats van een knop per actie. */
+.arr-doc .arr-navrij{display:flex;align-items:center;gap:2px;border-top:1px solid var(--lijn)}
+.arr-doc .arr-navrij:first-of-type{border-top:0}
+.arr-doc .arr-nav{flex:1;min-width:0;display:flex;align-items:center;gap:10px;min-height:56px;padding:8px 10px;margin:0 -10px;border-radius:16px;text-decoration:none;color:inherit}
+.arr-doc .arr-nav:hover{background:var(--grond)}
+.arr-doc .arr-nav>svg{flex:none;color:var(--muted)}
+.arr-doc .arr-nav-tekst{flex:1;min-width:0;display:grid;gap:1px}
+.arr-doc .arr-nav-tekst b{font-size:.94rem;line-height:1.3}
+.arr-doc .arr-nav-tekst span{font-size:.78rem;color:var(--muted)}
+.arr-doc .arr-nav-los{border:1px solid var(--lijn);border-radius:20px;background:var(--vlak);padding:4px 14px;text-decoration:none;color:inherit}
+.arr-doc .arr-nav-los:hover{background:var(--leisteen-zacht)}
+
+/* Rustige tekstknop voor tweede-keus acties; geen tweede pil naast de eerste. */
+.arr-doc .arr-stil{flex:none;appearance:none;-webkit-appearance:none;border:0;background:none;font:800 .82rem var(--sans);color:var(--goud-diep);text-decoration:none;cursor:pointer;padding:10px 12px;border-radius:50px;min-height:44px;display:inline-flex;align-items:center;white-space:nowrap}
+.arr-doc .arr-stil:hover{background:var(--grond);color:var(--inkt)}
+.arr-doc .arr-stil.is-gevaar{color:var(--rood)}
+.arr-doc .arr-stil.is-gevaar:hover{background:var(--rood-zacht);color:var(--rood)}
+
+/* Eén duidelijke hoofdactie bovenaan een scherm. */
+.arr-doc .arr-hoofdactie{display:flex;align-items:center;gap:12px;background:var(--vlak);border:1px solid var(--lijn);border-radius:20px;padding:14px 16px;text-decoration:none;color:inherit}
+.arr-doc .arr-hoofdactie:hover{border-color:var(--goud);background:#fffdf8}
+.arr-doc .arr-hoofdactie>svg{flex:none;color:var(--muted)}
+.arr-doc .arr-hoofdactie-icoon{flex:none;width:42px;height:42px;border-radius:50%;display:grid;place-items:center;background:var(--goud);color:#fff}
+.arr-doc .arr-hoofdactie-tekst{flex:1;min-width:0;display:grid;gap:1px}
+.arr-doc .arr-hoofdactie-tekst b{font-size:.96rem}
+.arr-doc .arr-hoofdactie-tekst span{font-size:.78rem;color:var(--muted)}
+
+.arr-doc .arr-kaart-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 -12px 0 0}
+
+/* Exports: ingeklapt, want zelden nodig. */
+.arr-doc .arr-vouw{padding:0}
+.arr-doc .arr-vouw>summary{display:flex;align-items:center;gap:10px;padding:16px;cursor:pointer;list-style:none;min-height:44px}
+.arr-doc .arr-vouw>summary::-webkit-details-marker{display:none}
+.arr-doc .arr-vouw>summary .arr-sub{flex:1;min-width:0}
+.arr-doc .arr-vouw>summary>svg{flex:none;color:var(--muted);transition:transform .2s}
+.arr-doc .arr-vouw[open]>summary>svg{transform:rotate(90deg)}
+.arr-doc .arr-vouw-inhoud{padding:0 16px 8px;display:grid}
+.arr-doc .arr-exportrij{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;padding:12px 0;border-top:1px solid var(--lijn)}
+.arr-doc .arr-exportrij .arr-periode{flex:1 1 100%;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.arr-doc .arr-exportrij .arr-veld input{border-radius:12px}
+
+/* Opslaanbalk onder het formulier. */
+.arr-doc .arr-opslaanbalk{position:sticky;bottom:12px;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--leisteen-diep);color:#fff;border-radius:18px;padding:10px 12px 10px 16px;box-shadow:0 12px 30px -16px rgba(0,0,0,.6)}
+.arr-doc .arr-opslaanbalk .arr-sub{color:#b9c3c6}
+.arr-doc .arr-opslaanbalk .arr-knop{min-width:150px}
+.arr-doc .arr-afsluiter{display:grid;gap:8px;justify-items:start;margin:4px 0 0;padding:0 2px}
+
 .arr-doc .arr-zoek{width:100%;font:inherit;min-height:44px;padding:0 16px;border:1.5px solid #d5dadb;border-radius:50px;background:#fff;color:var(--inkt)}
 .arr-doc .arr-zoek:focus-visible{outline:3px solid rgba(219,159,48,.5);outline-offset:2px}
 .arr-doc a.arr-lnaam{text-decoration:none;color:inherit}
@@ -6910,9 +6969,7 @@ function arrahma_docenten_css(): string {
   .arr-doc .arr-kop-na .arr-acties{width:340px}
   .arr-doc .arr-inhoud{padding:24px 16px}
   .arr-doc .arr-velden{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
-  .arr-doc .arr-klasrij>.arr-lnaam{flex:1 1 auto}
-  .arr-doc .arr-rijknoppen{flex:0 0 auto}
-  .arr-doc .arr-rijknoppen .arr-knop{flex:0 0 auto}
+  .arr-doc .arr-exportrij .arr-periode{flex:0 1 420px;margin-left:auto}
   .arr-doc .arr-knoprij .arr-knop{flex:none;min-width:220px}
 
   .arr-doc .arr-kop-na .arr-samenvatting{flex:1 1 380px;max-width:520px;width:auto}
