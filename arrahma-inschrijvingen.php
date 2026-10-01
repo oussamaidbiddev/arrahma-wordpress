@@ -5048,12 +5048,16 @@ function arrahma_docenten_overzicht( string $basis, array $eenheden ): void {
             . '<div' . ( $n_open ? ' class="is-rood"' : '' ) . '><strong>' . $n_open . '</strong><span>niet ingevuld</span></div>'
             . '<div><strong>' . count( $items ) . '</strong><span>' . ( count( $items ) === 1 ? 'groep' : 'groepen' ) . '</span></div></div>';
     }
+    // Beide knoppen in één groep: naast elkaar op de telefoon, rechts uitgelijnd op een breed scherm.
+    $acties = '';
     if ( arrahma_mag_beheer() ) {
-        $na .= '<a class="arr-knop arr-knop-licht-op-donker" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] ) ) . '">' . arrahma_icoon( 'lijst', 18 ) . 'Beheer</a>';
+        $acties .= '<a class="arr-knop arr-knop-licht-op-donker" href="' . esc_url( arrahma_docenten_link( $basis, [ 'beheer' => 'overzicht' ] ) ) . '">' . arrahma_icoon( 'lijst', 18 ) . 'Beheer</a>';
     }
     if ( $bestuur ) {
-        $na .= '<a class="arr-knop arr-knop-licht-op-donker" href="' . esc_url( arrahma_docenten_link( $basis, [ 'bestuur' => 1 ] ) ) . '">' . arrahma_icoon( 'kal', 18 ) . 'Maandoverzicht</a>';
+        $acties .= '<a class="arr-knop arr-knop-licht-op-donker" href="' . esc_url( arrahma_docenten_link( $basis, [ 'bestuur' => 1 ] ) ) . '">' . arrahma_icoon( 'kal', 18 ) . 'Maandoverzicht</a>';
     }
+    if ( $acties !== '' ) $na .= '<div class="arr-kop-acties">' . $acties . '</div>';
+
     arrahma_docenten_kop( [
         'boven'  => 'Assalamu alaykum, ' . $voornaam,
         'rechts' => '<a class="arr-terug" href="' . esc_url( wp_logout_url( $basis ) ) . '">Uitloggen</a>',
@@ -6591,6 +6595,8 @@ function arrahma_docenten_css(): string {
 
 .arr-doc .arr-kop{background:var(--leisteen-diep);color:#fff;padding:16px max(18px,calc((100% - var(--breedte))/2 + 18px)) 18px;display:grid;gap:12px}
 .arr-doc .arr-kop-na{display:grid;gap:12px}
+.arr-doc .arr-kop-acties{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px}
+.arr-doc .arr-kop-acties .arr-knop{width:100%;padding:0 10px}
 .arr-doc .arr-kop-rij{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:24px}
 .arr-doc .arr-terug{display:inline-flex;align-items:center;gap:4px;color:#cfd6d8;font-size:.84rem;font-weight:600;text-decoration:none}
 .arr-doc .arr-terug:hover{color:#fff}
@@ -6815,8 +6821,11 @@ function arrahma_docenten_css(): string {
 .arr-doc .arr-vouw>summary>svg{flex:none;color:var(--muted);transition:transform .2s}
 .arr-doc .arr-vouw[open]>summary>svg{transform:rotate(90deg)}
 .arr-doc .arr-vouw-inhoud{padding:0 16px 8px;display:grid}
-.arr-doc .arr-exportrij{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;padding:12px 0;border-top:1px solid var(--lijn)}
-.arr-doc .arr-exportrij .arr-periode{flex:1 1 100%;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.arr-doc .arr-exportrij{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;margin:0;padding:12px 0;border-top:1px solid var(--lijn)}
+.arr-doc .arr-exportrij>.arr-nav-tekst{flex:1 1 150px}
+.arr-doc .arr-exportrij>.arr-stil{margin-left:auto}
+/* De periode hoort onder de titelregel, niet ernaast: anders duwt hij de titel weg. */
+.arr-doc .arr-exportrij .arr-periode{flex:1 1 100%;order:3;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0}
 .arr-doc .arr-exportrij .arr-veld input{border-radius:12px}
 
 /* Opslaanbalk onder het formulier. */
@@ -6967,9 +6976,11 @@ function arrahma_docenten_css(): string {
   .arr-doc .arr-kop-na .arr-wissel{width:260px}
   .arr-doc .arr-kop-na .arr-datumnav{flex:1 1 300px;min-width:280px;max-width:420px}
   .arr-doc .arr-kop-na .arr-acties{width:340px}
+  .arr-doc .arr-kop-acties{grid-auto-columns:auto;margin-left:auto;gap:10px}
+  .arr-doc .arr-kop-acties .arr-knop{width:auto;padding:0 18px}
   .arr-doc .arr-inhoud{padding:24px 16px}
   .arr-doc .arr-velden{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
-  .arr-doc .arr-exportrij .arr-periode{flex:0 1 420px;margin-left:auto}
+  .arr-doc .arr-exportrij .arr-periode{max-width:460px}
   .arr-doc .arr-knoprij .arr-knop{flex:none;min-width:220px}
 
   .arr-doc .arr-kop-na .arr-samenvatting{flex:1 1 380px;max-width:520px;width:auto}
