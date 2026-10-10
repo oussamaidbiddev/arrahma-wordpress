@@ -5779,7 +5779,7 @@ function arrahma_docenten_zoek_js(): void {
       var uit = document.getElementById('arr-spot-uit');
       var melding = document.getElementById('arr-spot-melding');
       var url = spot.getAttribute('data-ajax'), nonce = spot.getAttribute('data-nonce');
-      var vorigeFocus = null, wacht = null, lopend = null, actief = -1;
+      var vorigeFocus = null, wacht = null, lopend = null, actief = -1, negeerFocus = false;
 
       function regels() { return Array.prototype.slice.call(uit.querySelectorAll('.arr-nav')); }
 
@@ -5843,10 +5843,15 @@ function arrahma_docenten_zoek_js(): void {
       }
 
       function sluit() {
+        if (spot.hidden) return;
         spot.hidden = true;
         document.body.classList.remove('arr-spot-open');
         if (lopend) lopend.abort();
+        // De focus gaat terug naar waar je vandaan kwam. Is dat het zoekveld in de kop, dan zou
+        // focusin de overlay meteen weer openen; daarom slaan we die ene focus over.
+        negeerFocus = true;
         if (vorigeFocus && vorigeFocus.focus) vorigeFocus.focus();
+        negeerFocus = false;
       }
 
       // De knop en het veld in de kop openen de overlay; zonder JS blijven het een link en een formulier.
@@ -5856,8 +5861,13 @@ function arrahma_docenten_zoek_js(): void {
         if (ev.target.closest('[data-sluit]')) { ev.preventDefault(); sluit(); }
       });
       document.addEventListener('focusin', function (ev) {
+        if (negeerFocus || !spot.hidden) return;
         var inv = ev.target.closest('.arr-zoekkop input');
-        if (inv && spot.hidden) { inv.blur(); open(inv.value, inv); }
+        if (inv) { inv.blur(); open(inv.value, inv); }
+      });
+      // Esc werkt ook als de focus buiten de kaart ligt, bijvoorbeeld na het klikken op een resultaat.
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && !spot.hidden) { ev.preventDefault(); sluit(); }
       });
 
       veld.addEventListener('input', function () {
@@ -5866,7 +5876,6 @@ function arrahma_docenten_zoek_js(): void {
       });
 
       kaart.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Escape') { ev.preventDefault(); sluit(); return; }
         if (ev.key === 'ArrowDown') { ev.preventDefault(); markeer(actief + 1); return; }
         if (ev.key === 'ArrowUp') { ev.preventDefault(); markeer(actief - 1); return; }
         if (ev.key === 'Enter') {
