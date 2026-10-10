@@ -5512,8 +5512,10 @@ function arrahma_docenten_klassen( string $basis, string $slot ): void {
             $huidig = isset( $klassen[ (string) $rij->klas ] ) ? (string) $rij->klas : '';
             echo '<label class="arr-lrij" data-klas="' . esc_attr( $huidig !== '' ? $huidig : 'geen' ) . '">'
                 . '<span class="arr-kies"><input type="checkbox" name="leerlingen[]" value="' . (int) $rij->id . '" aria-label="Selecteer ' . esc_attr( $naam ) . '"></span>'
-                . '<span class="arr-lnaam"><b>' . esc_html( $naam ) . '</b><span>' . esc_html( arrahma_niveau_label( $rij->niveau ) ) . '</span></span>'
-                . '<span class="arr-badge' . ( $huidig !== '' ? ' is-ok' : ' is-open' ) . '">' . esc_html( $huidig !== '' ? $klassen[ $huidig ] : 'Geen klas' ) . '</span></label>';
+                . '<span class="arr-lnaam"><b>' . esc_html( $naam ) . '</b><span>'
+                . esc_html( (string) $rij->niveau !== '' ? arrahma_niveau_label( (string) $rij->niveau ) : '' ) . '</span></span>'
+                . '<span class="arr-badge' . ( $huidig !== '' ? ' is-ok' : ' is-open' ) . '" title="' . esc_attr( $huidig !== '' ? $klassen[ $huidig ] : 'Geen klas' ) . '">'
+                . esc_html( $huidig !== '' ? $klassen[ $huidig ] : 'Geen klas' ) . '</span></label>';
         }
         echo '</div>';
 
@@ -6839,7 +6841,10 @@ function arrahma_docenten_css(): string {
 .arr-doc .arr-rij-g b{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
 .arr-doc .arr-wanneer{color:var(--muted);font-size:.76rem;white-space:nowrap}
 .arr-doc .arr-lrij .arr-badge{min-width:86px}
-.arr-doc .arr-badge{flex:none;min-width:62px;text-align:center;border-radius:50px;padding:3px 8px;font-size:.72rem;font-weight:800;background:var(--grond);color:var(--muted)}
+/* Een lange klasnaam mag de regel niet opeten: één regel, afgekapt, en de naam houdt voorrang.
+   De bovengrens is bewust een vaste maat: een percentage telt niet mee als de browser de
+   minimumbreedte van de regel uitrekent, en dan duwt zulke tekst alsnog de hele pagina breder. */
+.arr-doc .arr-badge{flex:0 1 auto;min-width:62px;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;border-radius:50px;padding:3px 8px;font-size:.72rem;font-weight:800;background:var(--grond);color:var(--muted)}
 .arr-doc .arr-badge.is-open{background:var(--rood-zacht);color:var(--rood)}
 .arr-doc .arr-badge.is-ok{background:var(--groen-zacht);color:var(--groen)}
 .arr-doc .arr-badge.is-vandaag{background:var(--goud);color:var(--inkt)}
@@ -7108,6 +7113,7 @@ function arrahma_docenten_css(): string {
 
 /* Tablet en groter: statusknoppen met tekst */
 @media (min-width:700px){
+  .arr-doc .arr-badge{max-width:260px}
   .arr-doc .arr-zoekknop{display:none}
   .arr-doc .arr-zoekkop{display:flex;align-items:center;gap:8px;flex:0 1 280px;margin:-6px 0;padding:0 14px;min-height:40px;border-radius:50px;background:rgba(255,255,255,.1);color:#cfd6d8}
   .arr-doc .arr-zoekkop:focus-within{background:#fff;color:var(--leisteen-diep)}
