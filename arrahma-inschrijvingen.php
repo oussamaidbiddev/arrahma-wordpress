@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.19.0
+ * Version:     1.20.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.19.0' );
+define( 'ARRAHMA_VERSION',     '1.20.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -4661,12 +4661,13 @@ function arrahma_docenten_shortcode(): string {
 
     $scherm = 'overzicht';
     $GLOBALS['arrahma_hoofd_open'] = false;
+    $GLOBALS['arrahma_basis']      = $basis;   // de kop heeft hem nodig voor het zoekveld
     ob_start();
     if ( ! is_user_logged_in() ) {
         $scherm = 'login';
         arrahma_docenten_login( $basis );
     } elseif ( ! current_user_can( ARRAHMA_DOCENT_CAP ) && ! arrahma_is_bestuur() ) {
-        arrahma_docenten_kop( [ 'boven' => 'Docenten', 'titel' => 'Geen toegang' ] );
+        arrahma_docenten_kop( [ 'geen_zoek' => true, 'boven' => 'Docenten', 'titel' => 'Geen toegang' ] );
         arrahma_docenten_leeg( 'link', 'Dit is geen docentaccount', 'Neem contact op met het bestuur als je lesgeeft en toegang nodig hebt.',
             wp_logout_url( $basis ), 'Uitloggen' );
     } else {
@@ -4691,6 +4692,9 @@ function arrahma_docenten_shortcode(): string {
         } elseif ( $leerling ) {
             $scherm = 'leerling';
             arrahma_docenten_leerling( $basis, $leerling, $sleutel );
+        } elseif ( isset( $_GET['zoek'] ) ) {
+            $scherm = 'zoeken';
+            arrahma_docenten_zoeken( $basis, sanitize_text_field( wp_unslash( $_GET['zoek'] ) ) );
         } elseif ( ! empty( $_GET['bestuur'] ) && arrahma_is_bestuur() ) {
             $scherm = 'bestuur';
             arrahma_docenten_bestuur( $basis );
@@ -4779,6 +4783,10 @@ function arrahma_docenten_kop( array $k ): void {
         echo '<span class="arr-boven">' . esc_html( $k['boven'] ?? '' ) . '</span>';
     }
     echo ! empty( $k['terug_url'] ) ? '<span class="arr-boven">' . esc_html( $k['boven'] ?? '' ) . '</span>' : ( $k['rechts'] ?? '' );
+    // Zoeken moet vanaf elk scherm kunnen; alleen het zoekscherm zelf heeft al een eigen veld.
+    if ( empty( $k['geen_zoek'] ) ) {
+        echo arrahma_docenten_zoekveld( $GLOBALS['arrahma_basis'] ?? arrahma_docenten_url() );
+    }
     echo '</div>';
 
     echo '<div class="arr-kop-titel">';
@@ -5605,6 +5613,129 @@ function arrahma_docenten_klassen_js(): void {
 }
 
 
+// ── Zoeken op naam ───────────────────────────────────────────
+// Vanaf elk scherm bereikbaar: de kop heeft een zoekveld (desktop) of een loepje (telefoon).
+
+define( 'ARRAHMA_ZOEK_MIN',  2 );    // korter zoeken levert de halve ledenlijst op
+define( 'ARRAHMA_ZOEK_MAX', 50 );    // meer resultaten dan dit is geen zoeken meer maar bladeren
+
+/**
+ * Leerlingen die op naam matchen én die deze gebruiker mag zien.
+ * We halen ruim op en filteren daarna met arrahma_mag_leerling(); dat houdt de rechtenregels
+ * op één plek en de aantallen zijn klein genoeg om dat te mogen doen.
+ */
+function arrahma_zoek_leerlingen( string $term ): array {
+    global $wpdb;
+    $term = trim( $term );
+    if ( function_exists( 'mb_strlen' ) ? mb_strlen( $term ) < ARRAHMA_ZOEK_MIN : strlen( $term ) < ARRAHMA_ZOEK_MIN ) {
+        return [];
+    }
+
+    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    $like  = '%' . $wpdb->esc_like( $term ) . '%';
+    $rijen = $wpdb->get_results( $wpdb->prepare(
+        "SELECT * FROM {$table}
+          WHERE voornaam LIKE %s OR achternaam LIKE %s OR CONCAT(voornaam, ' ', achternaam) LIKE %s
+          ORDER BY voornaam, achternaam
+          LIMIT %d",
+        $like, $like, $like, ARRAHMA_ZOEK_MAX * 4
+    ) );
+
+    $uit = [];
+    foreach ( $rijen as $rij ) {
+        if ( ! arrahma_mag_leerling( $rij ) ) continue;
+        $uit[] = $rij;
+        if ( count( $uit ) >= ARRAHMA_ZOEK_MAX ) break;
+    }
+    return $uit;
+}
+
+/** Waar een leerling les heeft: [ sleutel, titel ] — zijn klas, of anders zijn blok. */
+function arrahma_leerling_eenheid( $rij ): array {
+    $slot    = (string) ( $rij->rooster ?? '' );
+    $klas_id = (string) ( $rij->klas ?? '' );
+    $klassen = arrahma_klassen_van_slot( $slot );
+    if ( $klas_id !== '' && isset( $klassen[ $klas_id ] ) ) {
+        return [ 'sleutel' => $klas_id, 'titel' => $klassen[ $klas_id ], 'klas' => true ];
+    }
+    return [ 'sleutel' => $slot, 'titel' => $slot !== '' ? arrahma_roster_label( $slot ) : 'Nog geen groep', 'klas' => false ];
+}
+
+/** Zoekveld in de kop; op de telefoon alleen een loepje dat naar het zoekscherm gaat. */
+function arrahma_docenten_zoekveld( string $basis, string $term = '' ): string {
+    $verborgen = '';
+    $vraag     = wp_parse_url( $basis, PHP_URL_QUERY );
+    if ( $vraag ) {
+        parse_str( $vraag, $args );
+        foreach ( $args as $naam => $waarde ) {
+            if ( $naam === 'zoek' || ! is_scalar( $waarde ) ) continue;
+            $verborgen .= '<input type="hidden" name="' . esc_attr( $naam ) . '" value="' . esc_attr( (string) $waarde ) . '">';
+        }
+    }
+    $doel = strtok( $basis, '?' );
+
+    return '<a class="arr-zoekknop" href="' . esc_url( arrahma_docenten_link( $basis, [ 'zoek' => ' ' ] ) ) . '" aria-label="Zoek een leerling">'
+        . arrahma_icoon( 'zoek', 18 ) . '</a>'
+        . '<form class="arr-zoekkop" method="get" action="' . esc_url( $doel ) . '" role="search">' . $verborgen
+        . '<label class="arr-sr" for="arr-zoekkop">Zoek een leerling</label>'
+        . arrahma_icoon( 'zoek', 16 )
+        . '<input type="search" id="arr-zoekkop" name="zoek" value="' . esc_attr( $term ) . '" placeholder="Zoek een leerling…" autocomplete="off">'
+        . '</form>';
+}
+
+function arrahma_docenten_zoeken( string $basis, string $term ): void {
+    $term    = trim( $term );
+    $kort    = $term !== '' && ( function_exists( 'mb_strlen' ) ? mb_strlen( $term ) : strlen( $term ) ) < ARRAHMA_ZOEK_MIN;
+    $rijen   = $kort ? [] : arrahma_zoek_leerlingen( $term );
+    $aantal  = count( $rijen );
+
+    arrahma_docenten_kop( [
+        'geen_zoek'   => true,
+        'boven'       => 'Zoeken',
+        'titel'       => $term === '' ? 'Zoek een leerling' : $aantal . ' ' . ( $aantal === 1 ? 'resultaat' : 'resultaten' ),
+        'sub'         => $term === '' ? 'Op voornaam, achternaam of allebei' : 'voor "' . $term . '"',
+        'terug_url'   => $basis,
+        'terug_label' => 'Groepen',
+    ] );
+
+    echo '<div class="arr-inhoud">';
+    echo '<form method="get" action="' . esc_url( strtok( $basis, '?' ) ) . '" class="arr-zoekgroot" role="search">'
+        . '<label class="arr-sr" for="arr-zoek-groot">Zoek een leerling</label>'
+        . '<input type="search" id="arr-zoek-groot" class="arr-zoek" name="zoek" value="' . esc_attr( $term ) . '" placeholder="Zoek op naam…" autocomplete="off" autofocus>'
+        . '<button type="submit" class="arr-knop arr-knop-goud">Zoeken</button></form>';
+
+    if ( $term === '' || $kort ) {
+        echo '<p class="arr-sub">Typ minstens ' . (int) ARRAHMA_ZOEK_MIN . ' letters van de naam.</p></div>';
+        return;
+    }
+    if ( ! $rijen ) {
+        echo '</div>';
+        arrahma_docenten_leeg( 'link', 'Niemand gevonden', 'Geen leerling met "' . $term . '" in de naam, in de groepen die jij mag zien.', $basis, 'Naar mijn groepen' );
+        return;
+    }
+
+    echo '<section class="arr-kaart">';
+    foreach ( $rijen as $rij ) {
+        $naam    = trim( $rij->voornaam . ' ' . $rij->achternaam );
+        $eenheid = arrahma_leerling_eenheid( $rij );
+        $detail  = $eenheid['klas']
+            ? $eenheid['titel'] . ' · ' . arrahma_roster_label( (string) $rij->rooster )
+            : $eenheid['titel'];
+        $uit     = in_array( (string) $rij->status, arrahma_inactieve_statussen(), true );
+        echo '<div class="arr-navrij' . ( $uit ? ' is-uit' : '' ) . '">'
+            . '<a class="arr-nav" href="' . esc_url( arrahma_docenten_link( $basis, [ 'leerling' => (int) $rij->id, 'zoek' => $term ] ) ) . '">'
+            . '<span class="arr-av" aria-hidden="true">' . esc_html( arrahma_initialen( $naam ) ) . '</span>'
+            . '<span class="arr-nav-tekst"><b>' . esc_html( $naam ) . '</b><span>' . esc_html( $detail ) . '</span></span>'
+            . ( $uit ? '<span class="arr-badge">' . esc_html( arrahma_status_label( (string) $rij->status ) ) . '</span>' : '' )
+            . arrahma_icoon( 'rechts', 18 ) . '</a></div>';
+    }
+    echo '</section>';
+    if ( $aantal >= ARRAHMA_ZOEK_MAX ) {
+        echo '<p class="arr-sub">Alleen de eerste ' . (int) ARRAHMA_ZOEK_MAX . ' resultaten staan hier. Typ meer letters om te verfijnen.</p>';
+    }
+    echo '</div>';
+}
+
 // ── Beheer: blokken, leerlingen en exports ───────────────────
 // Eén plek waar coördinatoren (en het bestuur) hun eigen blokken bijhouden: leerling toevoegen,
 // bewerken, verplaatsen of uitschrijven, klassen beheren en exporteren. Bankgegevens blijven hier
@@ -6293,7 +6424,10 @@ function arrahma_docenten_leerling( string $basis, int $id, string $sleutel ): v
     $naam      = trim( $rij->voornaam . ' ' . $rij->achternaam );
     $slot      = (string) $rij->rooster;
     $eenheid   = $sleutel !== '' ? arrahma_mag_eenheid( $sleutel ) : null;
+    // Kwam je via de zoekresultaten binnen, dan gaat de terugknop daar ook weer heen.
+    $gezocht   = isset( $_GET['zoek'] ) ? sanitize_text_field( wp_unslash( $_GET['zoek'] ) ) : '';
     $terug     = $eenheid ? arrahma_docenten_link( $basis, [ 'eenheid' => $sleutel ] ) : $basis;
+    if ( $gezocht !== '' ) $terug = arrahma_docenten_link( $basis, [ 'zoek' => $gezocht ] );
     $klas      = arrahma_klassen_van_slot( $slot )[ (string) ( $rij->klas ?? '' ) ] ?? '';
     $leeftijd  = arrahma_leeftijd( $rij->geboortedatum );
     $dt        = arrahma_slot_dag_tijd( $slot );
@@ -6307,15 +6441,28 @@ function arrahma_docenten_leerling( string $basis, int $id, string $sleutel ): v
         . '</div>';
 
     arrahma_docenten_kop( [
-        'boven'       => arrahma_slot_doelgroep( $slot ) . ' · ' . arrahma_niveau_label( $rij->niveau ),
+        'boven'       => implode( ' · ', array_filter( [ arrahma_slot_doelgroep( $slot ), (string) $rij->niveau !== '' ? arrahma_niveau_label( (string) $rij->niveau ) : '' ] ) ),
         'titel'       => $naam,
         'sub'         => implode( ' · ', array_filter( [ $leeftijd, $klas, $dt['dag'] . ' ' . arrahma_slot_tijden( $slot )['start'] ] ) ),
         'terug_url'   => $terug,
-        'terug_label' => $eenheid ? arrahma_eenheid_weergave( $eenheid )['titel'] : 'Groepen',
+        'terug_label' => $gezocht !== '' ? 'Zoeken' : ( $eenheid ? arrahma_eenheid_weergave( $eenheid )['titel'] : 'Groepen' ),
         'avatar'      => arrahma_initialen( $naam ),
         'na'          => $acties,
     ] );
     arrahma_docenten_melding();
+
+    // Waar zit deze leerling? Vanuit een zoekresultaat is dat de eerste vraag.
+    $les  = arrahma_leerling_eenheid( $rij );
+    $heen = $les['sleutel'] !== '' && arrahma_mag_eenheid( $les['sleutel'] )
+        ? arrahma_docenten_link( $basis, [ 'eenheid' => $les['sleutel'] ] )
+        : '';
+    $regel = '<span class="arr-nav-tekst"><b>' . esc_html( $les['titel'] ) . '</b><span>'
+        . esc_html( $les['klas'] ? arrahma_roster_label( $slot ) : arrahma_slot_doelgroep( $slot ) ) . '</span></span>';
+    echo '<div class="arr-inhoud arr-lesregel">';
+    echo $heen !== ''
+        ? '<a class="arr-navrij arr-nav-los" href="' . esc_url( $heen ) . '">' . $regel . arrahma_icoon( 'rechts', 18 ) . '</a>'
+        : '<div class="arr-navrij arr-nav-los">' . $regel . '</div>';
+    echo '</div>';
 
     echo '<div class="arr-inhoud arr-leerling-raster">';
     arrahma_docenten_leerling_aanwezigheid( $rij );
@@ -6555,6 +6702,7 @@ function arrahma_docenten_iconen(): string {
         . '<symbol id="arr-i-afwezig" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></symbol>'
         . '<symbol id="arr-i-links" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>'
         . '<symbol id="arr-i-rechts" viewBox="0 0 24 24"><path d="M9.5 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></symbol>'
+        . '<symbol id="arr-i-zoek" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M16 16l4.5 4.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>'
         . '<symbol id="arr-i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>'
         . '<symbol id="arr-i-lijst" viewBox="0 0 24 24"><path d="M9 7h11M9 12h11M9 17h11" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="4.5" cy="7" r="1.4" fill="currentColor"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor"/><circle cx="4.5" cy="17" r="1.4" fill="currentColor"/></symbol>'
         . '<symbol id="arr-i-kal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="2.1"/><path d="M3.5 10h17M8 3v4M16 3v4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></symbol>'
@@ -6780,6 +6928,17 @@ function arrahma_docenten_css(): string {
 .arr-doc button.arr-bulk-knop.is-primair:disabled{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2);color:#cfd6d8}
 .arr-doc #arr-klas-filters{padding:0 0 8px}
 
+/* Zoeken: loepje in de kop op de telefoon, een veld zodra er ruimte is */
+.arr-doc .arr-zoekknop{flex:none;display:grid;place-items:center;width:40px;height:40px;margin:-8px -6px -8px 0;border-radius:50%;color:#cfd6d8;text-decoration:none}
+.arr-doc .arr-zoekknop:hover{background:rgba(255,255,255,.12);color:#fff}
+.arr-doc .arr-zoekkop{display:none}
+.arr-doc .arr-zoekgroot{display:flex;gap:8px;margin:0}
+.arr-doc .arr-zoekgroot .arr-zoek{flex:1;min-width:0}
+.arr-doc .arr-zoekgroot .arr-knop{flex:none}
+.arr-doc .arr-navrij.is-uit .arr-nav-tekst b{color:var(--muted);text-decoration:line-through}
+.arr-doc .arr-nav>.arr-av{flex:none}
+.arr-doc .arr-lesregel{padding-bottom:0}
+
 /* Beheer: overzicht, leerlingenlijst en formulier */
 .arr-doc .arr-tussenkop{margin:16px 0 2px;font-size:.72rem;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--goud-diep)}
 .arr-doc .arr-tussenkop:first-of-type{margin-top:4px}
@@ -6949,6 +7108,13 @@ function arrahma_docenten_css(): string {
 
 /* Tablet en groter: statusknoppen met tekst */
 @media (min-width:700px){
+  .arr-doc .arr-zoekknop{display:none}
+  .arr-doc .arr-zoekkop{display:flex;align-items:center;gap:8px;flex:0 1 280px;margin:-6px 0;padding:0 14px;min-height:40px;border-radius:50px;background:rgba(255,255,255,.1);color:#cfd6d8}
+  .arr-doc .arr-zoekkop:focus-within{background:#fff;color:var(--leisteen-diep)}
+  .arr-doc .arr-zoekkop>svg{flex:none}
+  .arr-doc .arr-zoekkop input{flex:1;min-width:0;border:0;background:none;font:inherit;font-size:.86rem;color:inherit;padding:0;min-height:40px}
+  .arr-doc .arr-zoekkop input::placeholder{color:currentColor;opacity:.75}
+  .arr-doc .arr-zoekkop input:focus{outline:none}
   .arr-doc .arr-st{gap:6px}
   .arr-doc .arr-st button{width:auto;min-width:108px;height:42px;padding:0 14px}
   .arr-doc .arr-st-tekst{display:inline}
