@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.20.0
+ * Version:     1.21.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.20.0' );
+define( 'ARRAHMA_VERSION',     '1.21.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -4706,6 +4706,9 @@ function arrahma_docenten_shortcode(): string {
         }
     }
     if ( ! empty( $GLOBALS['arrahma_hoofd_open'] ) ) echo '</div>'; // .arr-hoofd, geopend door de kop
+    if ( $scherm !== 'login' && ( current_user_can( ARRAHMA_DOCENT_CAP ) || arrahma_is_bestuur() ) ) {
+        arrahma_docenten_zoek_overlay( $basis );
+    }
     $inhoud = (string) ob_get_clean();
 
     return arrahma_docenten_css() . arrahma_docenten_iconen()
@@ -5685,6 +5688,198 @@ function arrahma_docenten_zoekveld( string $basis, string $term = '' ): string {
         . '</form>';
 }
 
+/** De resultaatregels; gedeeld door het zoekscherm en de overlay, zodat ze nooit uit elkaar lopen. */
+function arrahma_zoek_rijen_html( array $rijen, string $basis ): string {
+    $html = '<section class="arr-kaart arr-zoeklijst" role="listbox" aria-label="Zoekresultaten">';
+    foreach ( $rijen as $i => $rij ) {
+        $naam    = trim( $rij->voornaam . ' ' . $rij->achternaam );
+        $eenheid = arrahma_leerling_eenheid( $rij );
+        $detail  = $eenheid['klas']
+            ? $eenheid['titel'] . ' · ' . arrahma_roster_label( (string) $rij->rooster )
+            : $eenheid['titel'];
+        $uit     = in_array( (string) $rij->status, arrahma_inactieve_statussen(), true );
+        $html   .= '<div class="arr-navrij' . ( $uit ? ' is-uit' : '' ) . '">'
+            . '<a class="arr-nav" role="option" aria-selected="false" id="arr-zt-' . (int) $i . '" href="'
+            . esc_url( arrahma_docenten_link( $basis, [ 'leerling' => (int) $rij->id, 'zoek' => $GLOBALS['arrahma_zoekterm'] ?? '' ] ) ) . '">'
+            . '<span class="arr-av" aria-hidden="true">' . esc_html( arrahma_initialen( $naam ) ) . '</span>'
+            . '<span class="arr-nav-tekst"><b>' . esc_html( $naam ) . '</b><span>' . esc_html( $detail ) . '</span></span>'
+            . ( $uit ? '<span class="arr-badge">' . esc_html( arrahma_status_label( (string) $rij->status ) ) . '</span>' : '' )
+            . arrahma_icoon( 'rechts', 18 ) . '</a></div>';
+    }
+    return $html . '</section>';
+}
+
+// ── Zoekoverlay: live zoeken zonder de pagina te verlaten ────
+// Dezelfde regels als het zoekscherm, opgehaald via admin-ajax. Zonder JavaScript verandert er
+// niets: het veld in de kop blijft een gewoon formulier naar ?zoek=.
+
+add_action( 'wp_ajax_arrahma_zoek', 'arrahma_ajax_zoek' );
+
+function arrahma_ajax_zoek(): void {
+    check_ajax_referer( 'arrahma_zoek', 'nonce' );
+    if ( ! current_user_can( ARRAHMA_DOCENT_CAP ) && ! arrahma_is_bestuur() ) {
+        wp_send_json_error( [ 'bericht' => 'Geen toegang.' ], 403 );
+    }
+    nocache_headers();   // zoekresultaten zijn persoonlijk; nooit bewaren onderweg
+
+    $term  = sanitize_text_field( wp_unslash( $_POST['zoek'] ?? '' ) );
+    $basis = arrahma_docenten_url();   // nooit een url uit het verzoek vertrouwen
+    $lang  = function_exists( 'mb_strlen' ) ? mb_strlen( trim( $term ) ) : strlen( trim( $term ) );
+
+    if ( $lang < ARRAHMA_ZOEK_MIN ) {
+        wp_send_json_success( [
+            'aantal' => 0,
+            'html'   => '<p class="arr-spot-hint">Typ minstens ' . (int) ARRAHMA_ZOEK_MIN . ' letters van de naam.</p>',
+        ] );
+    }
+
+    $GLOBALS['arrahma_zoekterm'] = $term;
+    $rijen = arrahma_zoek_leerlingen( $term );
+    if ( ! $rijen ) {
+        wp_send_json_success( [
+            'aantal' => 0,
+            'html'   => '<p class="arr-spot-hint">Niemand gevonden met &ldquo;' . esc_html( $term ) . '&rdquo; in de naam.</p>',
+        ] );
+    }
+
+    $html = arrahma_zoek_rijen_html( $rijen, $basis );
+    if ( count( $rijen ) >= ARRAHMA_ZOEK_MAX ) {
+        $html .= '<p class="arr-spot-hint">Alleen de eerste ' . (int) ARRAHMA_ZOEK_MAX . ' resultaten. Typ meer letters om te verfijnen.</p>';
+    }
+    wp_send_json_success( [ 'aantal' => count( $rijen ), 'html' => $html ] );
+}
+
+/** De overlay zelf: één keer per pagina, onderaan. */
+function arrahma_docenten_zoek_overlay( string $basis ): void {
+    echo '<div class="arr-spot" id="arr-spot" hidden data-ajax="' . esc_url( admin_url( 'admin-ajax.php' ) ) . '"'
+        . ' data-nonce="' . esc_attr( wp_create_nonce( 'arrahma_zoek' ) ) . '">'
+        . '<div class="arr-spot-achter" data-sluit></div>'
+        . '<div class="arr-spot-kaart" role="dialog" aria-modal="true" aria-label="Zoek een leerling">'
+        . '<form class="arr-spot-veld" method="get" action="' . esc_url( strtok( $basis, '?' ) ) . '" role="search">'
+        . arrahma_icoon( 'zoek', 18 )
+        . '<label class="arr-sr" for="arr-spot-invoer">Zoek een leerling</label>'
+        . '<input type="search" id="arr-spot-invoer" name="zoek" placeholder="Zoek een leerling…" autocomplete="off"'
+        . ' role="combobox" aria-expanded="false" aria-controls="arr-spot-uit" aria-autocomplete="list">'
+        . '<button type="button" class="arr-spot-sluit" data-sluit aria-label="Sluiten">Esc</button>'
+        . '</form>'
+        . '<div class="arr-spot-uit" id="arr-spot-uit"><p class="arr-spot-hint">Typ minstens ' . (int) ARRAHMA_ZOEK_MIN . ' letters van de naam.</p></div>'
+        . '<p class="arr-sr" id="arr-spot-melding" aria-live="polite"></p>'
+        . '</div></div>';
+    arrahma_docenten_zoek_js();
+}
+
+function arrahma_docenten_zoek_js(): void {
+    ?>
+    <script>
+    (function () {
+      var spot = document.getElementById('arr-spot');
+      if (!spot || !window.fetch) return;                      // zonder fetch blijft het gewone formulier staan
+      var kaart = spot.querySelector('.arr-spot-kaart');
+      var veld = document.getElementById('arr-spot-invoer');
+      var uit = document.getElementById('arr-spot-uit');
+      var melding = document.getElementById('arr-spot-melding');
+      var url = spot.getAttribute('data-ajax'), nonce = spot.getAttribute('data-nonce');
+      var vorigeFocus = null, wacht = null, lopend = null, actief = -1;
+
+      function regels() { return Array.prototype.slice.call(uit.querySelectorAll('.arr-nav')); }
+
+      function markeer(n) {
+        var r = regels();
+        if (!r.length) { actief = -1; return; }
+        if (n < 0) n = r.length - 1;
+        if (n >= r.length) n = 0;
+        actief = n;
+        r.forEach(function (a, i) {
+          var aan = i === n;
+          a.classList.toggle('is-actief', aan);
+          a.setAttribute('aria-selected', aan ? 'true' : 'false');
+          if (aan) { a.scrollIntoView({ block: 'nearest' }); veld.setAttribute('aria-activedescendant', a.id); }
+        });
+      }
+
+      function toon(html, aantal) {
+        uit.innerHTML = html;
+        actief = -1;
+        veld.removeAttribute('aria-activedescendant');
+        veld.setAttribute('aria-expanded', aantal > 0 ? 'true' : 'false');
+        melding.textContent = aantal + (aantal === 1 ? ' resultaat' : ' resultaten');
+      }
+
+      function zoek() {
+        var term = veld.value.trim();
+        if (lopend) lopend.abort();
+        if (term.length < 2) {
+          toon('<p class="arr-spot-hint">Typ minstens 2 letters van de naam.</p>', 0);
+          return;
+        }
+        uit.classList.add('is-bezig');
+        var fd = new FormData();
+        fd.append('action', 'arrahma_zoek');
+        fd.append('nonce', nonce);
+        fd.append('zoek', term);
+        lopend = (window.AbortController ? new AbortController() : null);
+        fetch(url, { method: 'POST', body: fd, credentials: 'same-origin', signal: lopend ? lopend.signal : undefined })
+          .then(function (r) { return r.json(); })
+          .then(function (a) {
+            uit.classList.remove('is-bezig');
+            if (a && a.success) toon(a.data.html, a.data.aantal);
+            else toon('<p class="arr-spot-hint">Zoeken lukte niet. Ben je nog ingelogd?</p>', 0);
+          })
+          .catch(function (e) {
+            if (e && e.name === 'AbortError') return;           // opgevolgd door een nieuwere toets
+            uit.classList.remove('is-bezig');
+            toon('<p class="arr-spot-hint">Geen verbinding. Probeer het opnieuw.</p>', 0);
+          });
+      }
+
+      function open(start, vanaf) {
+        vorigeFocus = vanaf || document.activeElement;         // hierheen gaat de focus terug bij sluiten
+        spot.hidden = false;
+        document.body.classList.add('arr-spot-open');
+        veld.value = start || '';
+        veld.focus();
+        veld.select();
+        if (veld.value.trim().length >= 2) zoek();
+      }
+
+      function sluit() {
+        spot.hidden = true;
+        document.body.classList.remove('arr-spot-open');
+        if (lopend) lopend.abort();
+        if (vorigeFocus && vorigeFocus.focus) vorigeFocus.focus();
+      }
+
+      // De knop en het veld in de kop openen de overlay; zonder JS blijven het een link en een formulier.
+      document.addEventListener('click', function (ev) {
+        var knop = ev.target.closest('.arr-zoekknop');
+        if (knop) { ev.preventDefault(); open('', knop); return; }
+        if (ev.target.closest('[data-sluit]')) { ev.preventDefault(); sluit(); }
+      });
+      document.addEventListener('focusin', function (ev) {
+        var inv = ev.target.closest('.arr-zoekkop input');
+        if (inv && spot.hidden) { inv.blur(); open(inv.value, inv); }
+      });
+
+      veld.addEventListener('input', function () {
+        clearTimeout(wacht);
+        wacht = setTimeout(zoek, 220);                          // niet bij elke toetsaanslag het web op
+      });
+
+      kaart.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') { ev.preventDefault(); sluit(); return; }
+        if (ev.key === 'ArrowDown') { ev.preventDefault(); markeer(actief + 1); return; }
+        if (ev.key === 'ArrowUp') { ev.preventDefault(); markeer(actief - 1); return; }
+        if (ev.key === 'Enter') {
+          var r = regels();
+          if (actief >= 0 && r[actief]) { ev.preventDefault(); window.location.href = r[actief].href; }
+          // anders: het formulier gaat gewoon naar de volledige resultatenpagina
+        }
+      });
+    })();
+    </script>
+    <?php
+}
+
 function arrahma_docenten_zoeken( string $basis, string $term ): void {
     $term    = trim( $term );
     $kort    = $term !== '' && ( function_exists( 'mb_strlen' ) ? mb_strlen( $term ) : strlen( $term ) ) < ARRAHMA_ZOEK_MIN;
@@ -5716,22 +5911,8 @@ function arrahma_docenten_zoeken( string $basis, string $term ): void {
         return;
     }
 
-    echo '<section class="arr-kaart">';
-    foreach ( $rijen as $rij ) {
-        $naam    = trim( $rij->voornaam . ' ' . $rij->achternaam );
-        $eenheid = arrahma_leerling_eenheid( $rij );
-        $detail  = $eenheid['klas']
-            ? $eenheid['titel'] . ' · ' . arrahma_roster_label( (string) $rij->rooster )
-            : $eenheid['titel'];
-        $uit     = in_array( (string) $rij->status, arrahma_inactieve_statussen(), true );
-        echo '<div class="arr-navrij' . ( $uit ? ' is-uit' : '' ) . '">'
-            . '<a class="arr-nav" href="' . esc_url( arrahma_docenten_link( $basis, [ 'leerling' => (int) $rij->id, 'zoek' => $term ] ) ) . '">'
-            . '<span class="arr-av" aria-hidden="true">' . esc_html( arrahma_initialen( $naam ) ) . '</span>'
-            . '<span class="arr-nav-tekst"><b>' . esc_html( $naam ) . '</b><span>' . esc_html( $detail ) . '</span></span>'
-            . ( $uit ? '<span class="arr-badge">' . esc_html( arrahma_status_label( (string) $rij->status ) ) . '</span>' : '' )
-            . arrahma_icoon( 'rechts', 18 ) . '</a></div>';
-    }
-    echo '</section>';
+    $GLOBALS['arrahma_zoekterm'] = $term;
+    echo arrahma_zoek_rijen_html( $rijen, $basis );
     if ( $aantal >= ARRAHMA_ZOEK_MAX ) {
         echo '<p class="arr-sub">Alleen de eerste ' . (int) ARRAHMA_ZOEK_MAX . ' resultaten staan hier. Typ meer letters om te verfijnen.</p>';
     }
@@ -6932,6 +7113,24 @@ function arrahma_docenten_css(): string {
 .arr-doc button.arr-bulk-knop:disabled{opacity:.45;cursor:default}
 .arr-doc button.arr-bulk-knop.is-primair:disabled{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2);color:#cfd6d8}
 .arr-doc #arr-klas-filters{padding:0 0 8px}
+
+/* Zoekoverlay: ligt over de pagina heen, zoals Spotlight */
+.arr-doc .arr-spot{position:fixed;inset:0;z-index:999;display:flex;justify-content:center;padding:12px}
+.arr-doc .arr-spot[hidden]{display:none}
+.arr-doc .arr-spot-achter{position:absolute;inset:0;background:rgba(14,20,22,.55);backdrop-filter:blur(3px)}
+.arr-doc .arr-spot-kaart{position:relative;width:100%;max-width:560px;margin-top:8vh;align-self:flex-start;background:#fff;border-radius:22px;box-shadow:0 30px 70px -25px rgba(0,0,0,.65);display:grid;gap:0;max-height:84vh;overflow:hidden}
+.arr-doc .arr-spot-veld{display:flex;align-items:center;gap:10px;margin:0;padding:12px 14px;border-bottom:1px solid var(--lijn);color:var(--muted)}
+.arr-doc .arr-spot-veld>svg{flex:none}
+.arr-doc .arr-spot-veld input{flex:1;min-width:0;border:0;background:none;font:inherit;font-size:1.05rem;color:var(--inkt);min-height:44px;padding:0}
+.arr-doc .arr-spot-veld input:focus{outline:none}
+.arr-doc .arr-spot-sluit{flex:none;appearance:none;-webkit-appearance:none;border:1px solid var(--lijn);background:var(--grond);color:var(--muted);font:700 .72rem var(--sans);padding:6px 10px;border-radius:8px;cursor:pointer}
+.arr-doc .arr-spot-sluit:hover{background:var(--leisteen);color:#fff;border-color:var(--leisteen)}
+.arr-doc .arr-spot-uit{overflow-y:auto;padding:8px 14px 14px;-webkit-overflow-scrolling:touch}
+.arr-doc .arr-spot-uit.is-bezig{opacity:.55}
+.arr-doc .arr-spot-uit .arr-kaart{background:none;border:0;border-radius:0;padding:0;gap:0}
+.arr-doc .arr-spot-hint{margin:10px 2px;color:var(--muted);font-size:.86rem}
+.arr-doc .arr-spot-uit .arr-nav.is-actief{background:var(--leisteen-zacht)}
+body.arr-spot-open{overflow:hidden}
 
 /* Zoeken: loepje in de kop op de telefoon, een veld zodra er ruimte is */
 .arr-doc .arr-zoekknop{flex:none;display:grid;place-items:center;width:40px;height:40px;margin:-8px -6px -8px 0;border-radius:50%;color:#cfd6d8;text-decoration:none}
