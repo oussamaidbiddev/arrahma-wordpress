@@ -7140,17 +7140,21 @@ function arrahma_docenten_css(): string {
 .arr-doc #arr-klas-filters{padding:0 0 8px}
 
 /* Zoekoverlay: ligt over de pagina heen, zoals Spotlight */
-.arr-doc .arr-spot{position:fixed;inset:0;z-index:999;display:flex;justify-content:center;padding:12px}
+.arr-doc .arr-spot{position:fixed;inset:0;z-index:999;display:flex;justify-content:center;padding:12px;overscroll-behavior:contain}
+@media (max-width:699px){.arr-doc .arr-spot-kaart{margin-top:3vh;max-height:90vh;max-height:90dvh}}
 .arr-doc .arr-spot[hidden]{display:none}
 .arr-doc .arr-spot-achter{position:absolute;inset:0;background:rgba(14,20,22,.55);backdrop-filter:blur(3px)}
-.arr-doc .arr-spot-kaart{position:relative;width:100%;max-width:560px;margin-top:8vh;align-self:flex-start;background:#fff;border-radius:22px;box-shadow:0 30px 70px -25px rgba(0,0,0,.65);display:grid;gap:0;max-height:84vh;overflow:hidden}
-.arr-doc .arr-spot-veld{display:flex;align-items:center;gap:10px;margin:0;padding:12px 14px;border-bottom:1px solid var(--lijn);color:var(--muted)}
+/* Kolom met een vaste kop en één schuifbaar deel: het zoekveld blijft staan, de lijst scrollt.
+   min-height:0 is daarbij het hele punt — zonder dat weigert een flexkind te krimpen en krijgt
+   de lijst nooit een eigen hoogte om in te schuiven. dvh houdt rekening met het toetsenbord. */
+.arr-doc .arr-spot-kaart{position:relative;width:100%;max-width:560px;margin-top:8vh;align-self:flex-start;background:#fff;border-radius:22px;box-shadow:0 30px 70px -25px rgba(0,0,0,.65);display:flex;flex-direction:column;min-height:0;max-height:84vh;max-height:84dvh;overflow:hidden}
+.arr-doc .arr-spot-veld{flex:none;display:flex;align-items:center;gap:10px;margin:0;padding:12px 14px;border-bottom:1px solid var(--lijn);color:var(--muted)}
 .arr-doc .arr-spot-veld>svg{flex:none}
 .arr-doc .arr-spot-veld input{flex:1;min-width:0;border:0;background:none;font:inherit;font-size:1.05rem;color:var(--inkt);min-height:44px;padding:0}
 .arr-doc .arr-spot-veld input:focus{outline:none}
 .arr-doc .arr-spot-sluit{flex:none;appearance:none;-webkit-appearance:none;border:1px solid var(--lijn);background:var(--grond);color:var(--muted);font:700 .72rem var(--sans);padding:6px 10px;border-radius:8px;cursor:pointer}
 .arr-doc .arr-spot-sluit:hover{background:var(--leisteen);color:#fff;border-color:var(--leisteen)}
-.arr-doc .arr-spot-uit{overflow-y:auto;padding:8px 14px 14px;-webkit-overflow-scrolling:touch}
+.arr-doc .arr-spot-uit{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:8px 14px 14px;-webkit-overflow-scrolling:touch}
 .arr-doc .arr-spot-uit.is-bezig{opacity:.55}
 .arr-doc .arr-spot-uit .arr-kaart{background:none;border:0;border-radius:0;padding:0;gap:0}
 .arr-doc .arr-spot-hint{margin:10px 2px;color:var(--muted);font-size:.86rem}
