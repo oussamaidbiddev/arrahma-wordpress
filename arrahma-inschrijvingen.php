@@ -4786,10 +4786,6 @@ function arrahma_docenten_kop( array $k ): void {
         echo '<span class="arr-boven">' . esc_html( $k['boven'] ?? '' ) . '</span>';
     }
     echo ! empty( $k['terug_url'] ) ? '<span class="arr-boven">' . esc_html( $k['boven'] ?? '' ) . '</span>' : ( $k['rechts'] ?? '' );
-    // Zoeken moet vanaf elk scherm kunnen; alleen het zoekscherm zelf heeft al een eigen veld.
-    if ( empty( $k['geen_zoek'] ) ) {
-        echo arrahma_docenten_zoekveld( $GLOBALS['arrahma_basis'] ?? arrahma_docenten_url() );
-    }
     echo '</div>';
 
     echo '<div class="arr-kop-titel">';
@@ -4798,7 +4794,13 @@ function arrahma_docenten_kop( array $k ): void {
     }
     echo '<div><h2>' . esc_html( $k['titel'] ?? '' ) . '</h2>';
     if ( ! empty( $k['sub'] ) ) echo '<p class="arr-kop-sub">' . esc_html( $k['sub'] ) . '</p>';
-    echo '</div></div>';
+    echo '</div>';
+    // Zoeken hoort bij de titelregel, niet in de bovenste regel: daar staat op het beginscherm
+    // "Uitloggen", en twee kleine knopjes naast elkaar in dezelfde hoek is vragen om misklikken.
+    if ( empty( $k['geen_zoek'] ) ) {
+        echo arrahma_docenten_zoekveld( $GLOBALS['arrahma_basis'] ?? arrahma_docenten_url() );
+    }
+    echo '</div>';
     if ( ! empty( $k['na'] ) ) echo '<div class="arr-kop-na">' . $k['na'] . '</div>';
     echo '</header>';
     // Alles onder de kop komt in één gecentreerde kolom (breedte per scherm, zie CSS --breedte).
@@ -5071,7 +5073,8 @@ function arrahma_docenten_overzicht( string $basis, array $eenheden ): void {
 
     arrahma_docenten_kop( [
         'boven'  => 'Assalamu alaykum, ' . $voornaam,
-        'rechts' => '<a class="arr-terug" href="' . esc_url( wp_logout_url( $basis ) ) . '">Uitloggen</a>',
+        'rechts' => '<a class="arr-terug arr-uitloggen" href="' . esc_url( wp_logout_url( $basis ) ) . '"'
+            . ' onclick="return confirm(\'Uitloggen?\')">Uitloggen</a>',
         'titel'  => $bestuur ? 'Alle groepen' : 'Mijn groepen',
         'na'     => $na,
     ] );
@@ -6943,6 +6946,7 @@ function arrahma_docenten_css(): string {
 .arr-doc .arr-boven{font-size:.7rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--goud);text-align:right}
 .arr-doc .arr-kop-rij>.arr-boven:first-child{text-align:left}
 .arr-doc .arr-kop-titel{display:flex;gap:14px;align-items:center}
+.arr-doc .arr-kop-titel>div{flex:1;min-width:0}
 .arr-doc .arr-kop h2{margin:0;color:#fff;font-size:1.35rem;font-weight:700;line-height:1.2;text-wrap:balance}
 .arr-doc .arr-kop-sub{margin:2px 0 0;color:#b9c3c6;font-size:.85rem}
 .arr-doc .arr-wissel{display:grid;grid-template-columns:1fr 1fr;background:rgba(255,255,255,.08);border-radius:50px;padding:4px;gap:4px}
@@ -7142,8 +7146,8 @@ function arrahma_docenten_css(): string {
 body.arr-spot-open{overflow:hidden}
 
 /* Zoeken: loepje in de kop op de telefoon, een veld zodra er ruimte is */
-.arr-doc .arr-zoekknop{flex:none;display:grid;place-items:center;width:40px;height:40px;margin:-8px -6px -8px 0;border-radius:50%;color:#cfd6d8;text-decoration:none}
-.arr-doc .arr-zoekknop:hover{background:rgba(255,255,255,.12);color:#fff}
+.arr-doc .arr-zoekknop{flex:none;align-self:center;display:grid;place-items:center;width:44px;height:44px;margin-left:auto;border:1px solid rgba(255,255,255,.18);border-radius:50%;background:rgba(255,255,255,.08);color:#dbe2e4;text-decoration:none}
+.arr-doc .arr-zoekknop:hover{background:rgba(255,255,255,.2);color:#fff}
 .arr-doc .arr-zoekkop{display:none}
 .arr-doc .arr-zoekgroot{display:flex;gap:8px;margin:0}
 .arr-doc .arr-zoekgroot .arr-zoek{flex:1;min-width:0}
@@ -7323,7 +7327,7 @@ body.arr-spot-open{overflow:hidden}
 @media (min-width:700px){
   .arr-doc .arr-badge{max-width:260px}
   .arr-doc .arr-zoekknop{display:none}
-  .arr-doc .arr-zoekkop{display:flex;align-items:center;gap:8px;flex:0 1 280px;margin:-6px 0;padding:0 14px;min-height:40px;border-radius:50px;background:rgba(255,255,255,.1);color:#cfd6d8}
+  .arr-doc .arr-zoekkop{display:flex;align-items:center;gap:8px;flex:0 1 280px;margin-left:auto;padding:0 14px;min-height:44px;border-radius:50px;background:rgba(255,255,255,.1);color:#cfd6d8}
   .arr-doc .arr-zoekkop:focus-within{background:#fff;color:var(--leisteen-diep)}
   .arr-doc .arr-zoekkop>svg{flex:none}
   .arr-doc .arr-zoekkop input{flex:1;min-width:0;border:0;background:none;font:inherit;font-size:.86rem;color:inherit;padding:0;min-height:40px}
