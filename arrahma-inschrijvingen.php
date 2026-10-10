@@ -5783,6 +5783,17 @@ function arrahma_docenten_zoek_js(): void {
       var melding = document.getElementById('arr-spot-melding');
       var url = spot.getAttribute('data-ajax'), nonce = spot.getAttribute('data-nonce');
       var vorigeFocus = null, wacht = null, lopend = null, actief = -1, negeerFocus = false;
+      var kopVeld = document.querySelector('.arr-zoekkop input');
+
+      // Met JavaScript is het veld in de kop een knop naar de overlay, geen invoerveld: anders
+      // typ je na het sluiten in een veld dat niets doet. Zonder JavaScript blijft het gewoon typen.
+      if (kopVeld) {
+        kopVeld.readOnly = true;
+        kopVeld.addEventListener('keydown', function (ev) {
+          if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.key === 'Tab' || ev.key === 'Enter') return;
+          if (ev.key.length === 1) { ev.preventDefault(); open(kopVeld.value + ev.key, kopVeld); }
+        });
+      }
 
       function regels() { return Array.prototype.slice.call(uit.querySelectorAll('.arr-nav')); }
 
@@ -5852,6 +5863,7 @@ function arrahma_docenten_zoek_js(): void {
         if (lopend) lopend.abort();
         // De focus gaat terug naar waar je vandaan kwam. Is dat het zoekveld in de kop, dan zou
         // focusin de overlay meteen weer openen; daarom slaan we die ene focus over.
+        if (kopVeld) kopVeld.value = veld.value;               // het veld toont je laatste zoekopdracht
         negeerFocus = true;
         if (vorigeFocus && vorigeFocus.focus) vorigeFocus.focus();
         negeerFocus = false;
