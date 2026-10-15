@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.21.0
+ * Version:     1.22.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.21.0' );
+define( 'ARRAHMA_VERSION',     '1.22.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -4080,6 +4080,7 @@ define( 'ARRAHMA_NOTITIE_TABLE',       'arrahma_notities' );
 define( 'ARRAHMA_DOCENT_ROLE',         'arrahma_docent' );
 define( 'ARRAHMA_DOCENT_CAP',          'arrahma_aanwezigheid' );
 define( 'ARRAHMA_KLAS_CAP',            'arrahma_klassen_beheren' ); // coördinator: klassen van eigen blokken beheren
+define( 'ARRAHMA_BETALING_CAP',        'arrahma_betaalgegevens' );  // mag de bankgegevens van een leerling inzien
 define( 'ARRAHMA_DOCENT_META',         'arrahma_docent_eenheden' );
 define( 'ARRAHMA_KLASSEN_OPTION',      'arrahma_klassen' );
 define( 'ARRAHMA_VAKANTIES_OPTION',    'arrahma_vakanties' );
@@ -4232,6 +4233,14 @@ function arrahma_eenheid( string $sleutel ): ?array {
         ];
     }
     return null;
+}
+
+/**
+ * Mag dit account de bankgegevens van een leerling zien? Bestuur, of een docentaccount met het
+ * vinkje in wp-admin. Alleen inzien: wijzigen en exporteren blijft aan het bestuur.
+ */
+function arrahma_mag_betaalgegevens(): bool {
+    return arrahma_is_bestuur() || current_user_can( ARRAHMA_BETALING_CAP );
 }
 
 /** Alle eenheden: per blok/groep eerst het geheel, dan de klassen. */
@@ -6686,6 +6695,11 @@ function arrahma_docenten_leerling( string $basis, int $id, string $sleutel ): v
     $gegevens['Geboortedatum'] = $rij->geboortedatum ? arrahma_format_date( $rij->geboortedatum ) : '';
     $gegevens['Doelgroep']     = arrahma_category_labels()[ $rij->inschrijving_voor ] ?? $rij->inschrijving_voor;
     $gegevens['Lesmoment']     = arrahma_roster_label( $slot );
+    if ( arrahma_mag_betaalgegevens() ) {
+        $gegevens['Rekeningnummer']      = (string) $rij->rekeningnummer;
+        $gegevens['Naam rekeninghouder'] = (string) $rij->naam_rekeninghouder;
+        $gegevens['Betaalwijze']         = (string) $rij->betaalwijze !== '' ? arrahma_betaalwijze_label( (string) $rij->betaalwijze ) : '';
+    }
 
     echo '<section class="arr-kaart arr-kaart-contact"><h3 class="arr-kaart-kop">Contact &amp; gegevens</h3><dl class="arr-dl">';
     foreach ( $gegevens as $label => $waarde ) {
@@ -7583,15 +7597,19 @@ function arrahma_klassen_actie( string $actie ): array {
         case 'docenten_opslaan':
             $invoer = isset( $_POST['eenheden'] ) && is_array( $_POST['eenheden'] ) ? wp_unslash( $_POST['eenheden'] ) : [];
             $geldig = arrahma_alle_eenheden();
-            $coord = isset( $_POST['coordinator'] ) && is_array( $_POST['coordinator'] ) ? array_map( 'absint', array_keys( $_POST['coordinator'] ) ) : [];
+            $coord  = isset( $_POST['coordinator'] ) && is_array( $_POST['coordinator'] ) ? array_map( 'absint', array_keys( $_POST['coordinator'] ) ) : [];
+            $betaal = isset( $_POST['betaalinzage'] ) && is_array( $_POST['betaalinzage'] ) ? array_map( 'absint', array_keys( $_POST['betaalinzage'] ) ) : [];
             foreach ( get_users( [ 'role' => ARRAHMA_DOCENT_ROLE, 'fields' => 'ID' ] ) as $user_id ) {
                 $gekozen = isset( $invoer[ $user_id ] ) && is_array( $invoer[ $user_id ] ) ? array_map( 'sanitize_key', $invoer[ $user_id ] ) : [];
                 $gekozen = array_values( array_filter( $gekozen, function ( $k ) use ( $geldig ) { return isset( $geldig[ $k ] ); } ) );
                 update_user_meta( (int) $user_id, ARRAHMA_DOCENT_META, $gekozen );
 
                 // Coördinator: mag klassen van zijn eigen blokken maken en indelen (vaak een gedeeld account).
+                // Betaalinzage: mag de bankgegevens op de leerlingpagina zien. Beide rechten staan per
+                // account; een afwezig vinkje betekent dus het recht weghalen.
                 $gebruiker = new WP_User( (int) $user_id );
-                in_array( (int) $user_id, $coord, true ) ? $gebruiker->add_cap( ARRAHMA_KLAS_CAP ) : $gebruiker->remove_cap( ARRAHMA_KLAS_CAP );
+                in_array( (int) $user_id, $coord, true )  ? $gebruiker->add_cap( ARRAHMA_KLAS_CAP )     : $gebruiker->remove_cap( ARRAHMA_KLAS_CAP );
+                in_array( (int) $user_id, $betaal, true ) ? $gebruiker->add_cap( ARRAHMA_BETALING_CAP ) : $gebruiker->remove_cap( ARRAHMA_BETALING_CAP );
             }
             return [ true, 'Koppelingen van docenten opgeslagen.' ];
     }
@@ -7726,7 +7744,8 @@ function arrahma_klassen_tab_docenten(): void {
     echo '<p style="color:#666;max-width:760px">Een docent toevoegen: <a href="' . esc_url( admin_url( 'user-new.php' ) ) . '">Gebruikers → Nieuwe gebruiker</a>, '
         . 'kies bij <strong>Rol</strong> "Docent" en laat WordPress de inlogmail sturen. Koppel de docent daarna hier aan een of meer groepen of klassen. '
         . 'Stopt iemand, zet dan de rol op "Geen rol voor deze site" of verwijder het account. '
-        . 'Een <strong>coördinator</strong> is gewoon zo\'n account (mag ook een gedeeld account zijn) met het vinkje hieronder aan: die kan op /docenten zelf de klassen van zijn groepen regelen.</p>';
+        . 'Een <strong>coördinator</strong> is gewoon zo\'n account (mag ook een gedeeld account zijn) met het vinkje hieronder aan: die kan op /docenten zelf de klassen van zijn groepen regelen. '
+        . 'Met het tweede vinkje ziet iemand ook de betaalgegevens van een leerling; standaard blijven die op /docenten verborgen.</p>';
 
     if ( ! $docenten ) {
         echo '<p><em>Er zijn nog geen docenten.</em></p>';
@@ -7741,6 +7760,9 @@ function arrahma_klassen_tab_docenten(): void {
             . '<label style="display:block;margin-bottom:.6rem"><input type="checkbox" name="coordinator[' . (int) $docent->ID . ']" value="1"'
             . checked( user_can( $docent, ARRAHMA_KLAS_CAP ), true, false ) . '> <strong>Coördinator</strong> '
             . '<span style="color:#888">— mag op /docenten zelf klassen aanmaken, hernoemen en leerlingen indelen, voor de groepen hieronder.</span></label>'
+            . '<label style="display:block;margin-bottom:.6rem"><input type="checkbox" name="betaalinzage[' . (int) $docent->ID . ']" value="1"'
+            . checked( user_can( $docent, ARRAHMA_BETALING_CAP ), true, false ) . '> <strong>Mag betaalgegevens zien</strong> '
+            . '<span style="color:#888">— ziet rekeningnummer, naam rekeninghouder en betaalwijze op de leerlingpagina. Wijzigen en exporteren blijft hier in wp-admin.</span></label>'
             . '<input type="hidden" name="eenheden[' . (int) $docent->ID . '][]" value="">'
             . '<div style="columns:2 320px;column-gap:1.5rem">';
         foreach ( $eenheden as $sleutel => $eenheid ) {

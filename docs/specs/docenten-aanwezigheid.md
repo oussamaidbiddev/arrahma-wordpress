@@ -13,7 +13,7 @@ door de vereniging benaderd; het systeem mailt ouders niet.
 | Vraag | Besluit |
 |---|---|
 | Waar werken docenten? | Aparte pagina op de website (`/docenten`) achter de WordPress-login. Géén wp-admin. |
-| Wat zien docenten? | Persoonsgegevens van leerling en contactpersoon. **Geen** bankgegevens of betaalwijze. |
+| Wat zien docenten? | Persoonsgegevens van leerling en contactpersoon. **Geen** bankgegevens of betaalwijze — tenzij hun account het vinkje *Mag betaalgegevens zien* heeft (sinds 1.22.0); dan staan rekeningnummer, naam rekeninghouder en betaalwijze op de leerlingpagina. Wijzigen en exporteren blijft ook dan aan het bestuur. |
 | Wie is het bestuur? | Wie inlogt met een beheerdersaccount (`manage_options`). Geen aparte bestuursrol. |
 | Wie maakt klassen? | Beheerders én **coördinatoren**: een docentaccount (mag gedeeld zijn) met de capability `arrahma_klassen_beheren`, aan te zetten per account in wp-admin. Zij regelen de klassen van hun eigen blokken op /docenten zelf. |
 | Wie leest notities? | Alle docenten van die leerling en het bestuur. |
@@ -70,7 +70,7 @@ Pagina-layout in WordPress: **Elementor Canvas** (geen header/footer van thema o
 | Leerling bewerken | `beheer=leerling`, `id` (0 = nieuw, `slot` kiest het blok voor) | Formulier met leerling-, contact- en contactpersoongegevens, doelgroep, niveau, groep (alleen eigen blokken, met bezetting/capaciteit) en status. **Geen bankgegevens** — die blijven in wp-admin. Opslaan via `arrahma_verwerk_beheer_leerling_post()` (nonce per leerling-id) en de gedeelde `arrahma_sla_inschrijving_op()`. Een fout stuurt je terug naar hetzelfde formulier met je ingevulde waarden (transient `arrahma_beheer_form_<user>`). Verder **Uitschrijven** (status `uitgeschreven`, omkeerbaar met *Weer inschrijven*); definitief verwijderen kan alleen het bestuur in wp-admin. Toevoegen verstuurt geen e-mail. Opslaan zit in een meelopende balk onderaan; eronder een regel naar de leerlingpagina (aanwezigheid en notities) en als afsluiter de uitleg met een rode tekstknop *Leerling uitschrijven*. |
 | Klassen beheren | `beheer=klassen`, `slot` | Alleen voor wie dat blok mag beheren (`arrahma_mag_klassen()`): klassen aanmaken, hernoemen en verwijderen. Leerlingen indelen gaat met hetzelfde selectiepatroon als de presentielijst: filters (Alle · Nog niet ingedeeld · per klas), vinkjes met "Alles selecteren" (alleen wat het filter toont), en onderaan een balk met één keuzelijst **Verplaatsen naar…** (inclusief "Uit de klas halen") plus de knop **Verplaatsen** — één keuzelijst in plaats van een knop per klas, zodat de balk even groot blijft bij 2 of bij 20 klassen. Actie `indeling_bulk`; alleen leerlingen van dat blok en klassen van dat blok worden geraakt. Zonder JavaScript blijft alles zichtbaar en werkt het formulier gewoon. Knop "Klassen beheren" staat in de kop van de presentielijst en de kalender, en op de beheerpagina (`van=beheer` laat de terugknop naar Beheer wijzen in plaats van naar de groep). Formulieren lopen via `arrahma_verwerk_beheer_post()` (nonce per blok) en hergebruiken `arrahma_klassen_actie()`, dezelfde logica als wp-admin. Een klasnaam mag binnen hetzelfde blok maar één keer voorkomen (`arrahma_klasnaam_bezet()`, hoofdletters en dubbele spaties tellen niet mee); in een ander blok mag dezelfde naam wel. Dat weigert meteen een dubbel verstuurde POST; daarnaast schakelt `arrahma_docenten_formulier_js()` de knop uit zodra een beheerformulier verstuurd is, zodat een dubbele tik op de telefoon geen tweede klas maakt. |
 | Kalender | `eenheid`, `weergave=kalender`, `maand=JJJJ-MM` | maandraster; per lesdag compleet / deels / niet ingevuld / nog niet geweest, aantal afwezig; vakanties gearceerd met naam, vervallen les doorgestreept, extra les gelabeld, vandaag goud omrand; tik → presentielijst van die dag. |
-| Leerling | `leerling`, `eenheid`, `zoek` | kop met initialen, bel- en mailknop (contactpersoon eerst), direct onder de kop een regel met **de klas van deze leerling** (of zijn blok) die naar die eenheid linkt — zo kom je vanuit een zoekresultaat in één tik bij de klas — daarna aanwezigheid (tellingen, strip laatste 8 lessen in letters, alle lessen), notities (toevoegen; eigen aanpassen/verwijderen, bestuur alles), contact & gegevens. Geen bankgegevens. |
+| Leerling | `leerling`, `eenheid`, `zoek` | kop met initialen, bel- en mailknop (contactpersoon eerst), direct onder de kop een regel met **de klas van deze leerling** (of zijn blok) die naar die eenheid linkt — zo kom je vanuit een zoekresultaat in één tik bij de klas — daarna aanwezigheid (tellingen, strip laatste 8 lessen in letters, alle lessen), notities (toevoegen; eigen aanpassen/verwijderen, bestuur alles), contact & gegevens. Bankgegevens alleen met het recht *Mag betaalgegevens zien* (`arrahma_mag_betaalgegevens()`), onderaan dezelfde kaart en alleen als ze ingevuld zijn. |
 | Maandoverzicht (alleen bestuur) | `bestuur=1`, `maand` | rij per groep/klas × kolom per dag, zelfde tekens als de kalender, vakantieband, vandaag getint; zijbalk: % lessen compleet, % aanwezig of te laat, niet ingevulde lessen, vaak afwezig zonder bericht. |
 
 Lege toestanden zeggen waarom er niets staat en bieden de volgende stap (vakantie → volgende les, nog
@@ -123,6 +123,17 @@ Sinds 1.19.0 doen coördinatoren hun administratie op de site zelf; wp-admin bli
   (`arrahma_export_inschrijvingen_csv()`, zonder bankgegevens), aanwezigheid over een periode en notities.
   Alle drie beperkt tot `arrahma_beheer_slots()`; de wp-admin-exports zijn ongewijzigd site-breed en
   bevatten wél de bankgegevens.
+
+#### Recht: betaalgegevens inzien (1.22.0)
+
+- Per account een vinkje **Mag betaalgegevens zien** in *Klassen & docenten → Docenten*, naast het
+  coördinatorvinkje; opgeslagen in dezelfde actie `docenten_opslaan` met `add_cap()` /
+  `remove_cap()` over alle docentaccounts, dus een afwezig vinkje haalt het recht weg.
+- Capability `arrahma_betaalgegevens` (`ARRAHMA_BETALING_CAP`), net als het coördinatorrecht **niet**
+  aan de rol gekoppeld maar per gebruiker. Lezer: `arrahma_mag_betaalgegevens()` = bestuur of de cap.
+- Het recht geeft alleen **inzage op de leerlingpagina**. `arrahma_beheer_velden()` houdt de
+  bankvelden uit het bewerkformulier én uit de POST-whitelist, en de export op /docenten blijft
+  zonder bankkolommen — ook voor wie het recht heeft.
 
 ### Beheer (wp-admin, alleen beheerders)
 - **Inschrijvingen → Klassen & docenten**: tabbladen *Klassen* (aanmaken, hernoemen, verwijderen,
