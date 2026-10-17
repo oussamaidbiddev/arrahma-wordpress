@@ -104,6 +104,48 @@ Huisstijl (`arrahma_docenten_css()`): Open Sans; Roboto Slab alleen voor datums 
 leisteen / rood, altijd samen met een icoon of letter. Lettertypen komen van de site zelf (geen Google-verzoek).
 Alles afgeschermd onder `.arr-doc`. De pagina-URL wordt vastgelegd in optie `arrahma_docenten_url`.
 
+### Eigen lessen (1.23.0)
+
+Lessen die niet in het Arabisch onderwijs passen — bijvoorbeeld Qur'an muraja'a — maakt het bestuur
+zelf aan onder *Inschrijvingen → Klassen & docenten → **Eigen lessen***. Zo'n les is gewoon een
+roostersleutel, dus aanwezigheid, klassen, vakanties, capaciteit en de docentkoppeling werken er
+zonder meer op.
+
+- **Opslag**: optie `arrahma_eigen_lessen` = `[ 'eigen_<10 hex>' => [ naam, dag, tijd, velden[],
+  cap, actief ] ]`. De sleutel is bewust ondoorzichtig: overal gaat een slot door `sanitize_key()`,
+  dus een slug uit "Qur'an muraja'a" zou bij schrijven en lezen verschillen. Hernoemen is daardoor
+  gratis. Capaciteit staat in de les zelf, want de instellingenpagina herschrijft `arrahma_slot_caps`
+  volledig vanuit zijn eigen tabel (waar eigen lessen niet in staan).
+- **Aanhaakpunten**: `arrahma_roster_labels()`, `arrahma_slot_dag_tijd()`, `arrahma_default_cap_for()`,
+  `arrahma_default_slot_status()` (standaard `verborgen`), `arrahma_slot_doelgroep()` /
+  `arrahma_slot_naam()` (lesnaam) en `arrahma_slot_hoofdgroep()` (de slotsleutel → een eigen kopje in
+  Mijn groepen; de secties en hun namen worden daar dynamisch opgebouwd).
+- **Lesdagen** komen uit de dagtekst (`arrahma_weekdagen_uit_tekst()`). Een dag zonder herkenbare
+  weekdag wordt geweigerd — anders heeft de les nul lesdagen en is de presentielijst onbereikbaar.
+- **Veldprofiel**: per les vink je veldgroepen aan (telefoon, e-mail, geboortedatum, adres,
+  contactpersoon). Voor- en achternaam, groep, status en categorie staan altijd aan; niveau bestaat
+  niet voor eigen lessen. `arrahma_slot_veldprofiel( $slot, $basis )` snijdt `$basis`
+  (`arrahma_beheer_velden()` of `arrahma_editable_fields()`) bij, zodat de bankuitsluiting blijft staan.
+- **Opslaan is de doorsnede** van het profiel van de getoonde groep (uit de database) en dat van de
+  doelgroep. `$velden` is namelijk óók de kolomlijst van de UPDATE en de POST-lus maakt voor elk
+  ontbrekend veld een lege waarde: zonder die doorsnede wist een opslag precies de velden die niet op
+  het formulier stonden. Een verborgen veld behoudt dus zijn gegevens.
+- **E-mail** is alleen verplicht als de les erom vraagt (`arrahma_sla_inschrijving_op()`); wat er
+  staat moet wel kloppen. Deelnemers krijgen **geen bulkmail**: `arrahma_email_recipients()` slaat
+  eigen lessen over, anders liften ze mee op elke mail die "alle doelgroepen" kiest. Om dezelfde
+  reden kiest `arrahma_sample_row()` ze niet als voorbeeld in de e-maileditor.
+- **Categorie**: alle deelnemers krijgen `inschrijving_voor = eigen_les`, wel in
+  `arrahma_category_labels()` maar niet in `arrahma_active_categories()` — dat houdt ze uit het
+  formulier, de doelgroepkiezer, de sjablonen en de startdata. Op de leerlingpagina staat de lesnaam
+  als doelgroep.
+- **Niet op het inschrijfformulier**: standaardstatus `verborgen`, en de publieke endpoints
+  (`rooster-counts`, `form-mode`) en de formulierinstellingen laten eigen lessen weg.
+- **Waarborgen** bij beheer: unieke naam (ook tegenover bestaande roosterlabels), maximaal
+  `ARRAHMA_EIGEN_MAX` lessen, een bevestigingsvinkje zodra het verzetten van de dag aanwezigheid
+  buiten beeld zou duwen of het uitvinken van een veld gegevens zou verbergen, verwijderen alleen
+  zonder deelnemers én zonder aanwezigheid (anders **archiveren**), en bij verwijderen worden
+  klassen, vakanties, uitzonderingen, caps/statussen en docentkoppelingen van die les opgeruimd.
+
 ### Beheer op /docenten (coördinatoren en bestuur)
 
 Sinds 1.19.0 doen coördinatoren hun administratie op de site zelf; wp-admin blijft voor het bestuur.

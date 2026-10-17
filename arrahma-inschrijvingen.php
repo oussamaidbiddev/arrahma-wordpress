@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.22.0
+ * Version:     1.23.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.22.0' );
+define( 'ARRAHMA_VERSION',     '1.23.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -169,6 +169,9 @@ function arrahma_category_labels(): array {
         'zusters_jongeren'     => 'Zusters — jongeren (12–16)',
         'zusters_volwassenen'  => 'Zusters — volwassenen (17+)',
 
+        // Deelnemers aan een zelfgemaakte les; welke les het is, staat in hun rooster.
+        'eigen_les' => 'Eigen les',
+
         // ── Oud (niet meer op het formulier, blijven bestaan voor reeds opgeslagen inschrijvingen)
         'tieners_broeders' => 'Tieners — Broeders (12–17)',
         'tieners_zusters'  => 'Tieners — Zusters (12–17)',
@@ -191,6 +194,7 @@ function arrahma_category_short_label( string $categorie ): string {
         'broeders_volwassenen' => 'Broeders 17+',
         'zusters_jongeren'     => 'Zusters 12–16',
         'zusters_volwassenen'  => 'Zusters 17+',
+        'eigen_les'            => 'Eigen les',
     ];
     return $kort[ $categorie ] ?? ( arrahma_category_labels()[ $categorie ] ?? $categorie );
 }
@@ -298,10 +302,54 @@ function arrahma_slot_dag_tijd( string $key ): array {
         return [ 'dag' => $blok['dag'], 'tijd' => $blok['tijd'] ];
     }
 
+    $les = arrahma_eigen_les( $key );
+    if ( $les ) {
+        return [ 'dag' => (string) ( $les['dag'] ?? '' ), 'tijd' => (string) ( $les['tijd'] ?? '' ) ];
+    }
+
     return [ 'dag' => '', 'tijd' => '' ];
 }
 
 /** Vaste lesblokken (kinderen) plus alle lesgroepen (jongeren & volwassenen). */
+/**
+ * Zelfgemaakte lessen: [ sleutel => [ naam, dag, tijd, velden[], cap, prijs, zichtbaar, actief ] ].
+ *
+ * Een eigen les is gewoon een roostersleutel, net als een lesblok of een lesgroep. Daardoor werken
+ * aanwezigheid, klassen, vakanties en capaciteit er zonder meer op. Ze staan bewust niet op het
+ * inschrijfformulier: deelnemers worden met de hand ingevoerd via Beheer op /docenten.
+ */
+function arrahma_eigen_lessen( bool $ook_gearchiveerd = true ): array {
+    $opgeslagen = get_option( ARRAHMA_EIGEN_OPTION, [] );
+    if ( ! is_array( $opgeslagen ) ) return [];
+
+    $uit = [];
+    foreach ( $opgeslagen as $sleutel => $les ) {
+        if ( ! is_array( $les ) || ( $les['naam'] ?? '' ) === '' ) continue;
+        $les['actief'] = ! isset( $les['actief'] ) || (bool) $les['actief'];
+        if ( ! $ook_gearchiveerd && ! $les['actief'] ) continue;
+        $les['velden'] = is_array( $les['velden'] ?? null ) ? array_values( $les['velden'] ) : [];
+        $uit[ (string) $sleutel ] = $les;
+    }
+    return $uit;
+}
+
+function arrahma_eigen_les( string $slot ): ?array {
+    $les = arrahma_eigen_lessen()[ $slot ] ?? null;
+    return is_array( $les ) ? $les : null;
+}
+
+function arrahma_is_eigen_les( string $slot ): bool {
+    return arrahma_eigen_les( $slot ) !== null;
+}
+
+/** Leesbare naam van een eigen les, bijv. "Qur'an muraja'a — Zaterdag 09:00–11:00". */
+function arrahma_eigen_les_label( string $slot ): string {
+    $les = arrahma_eigen_les( $slot );
+    if ( ! $les ) return '';
+    $achter = trim( trim( (string) ( $les['dag'] ?? '' ) ) . ' ' . trim( (string) ( $les['tijd'] ?? '' ) ) );
+    return $achter !== '' ? $les['naam'] . ' — ' . $achter : (string) $les['naam'];
+}
+
 function arrahma_roster_labels(): array {
     $labels = [];
 
@@ -314,6 +362,11 @@ function arrahma_roster_labels(): array {
         $labels[ $key ] = arrahma_groep_label( $key );
     }
 
+    // Eigen lessen achteraan, zodat de volgorde van de vaste groepen niet verschuift.
+    foreach ( array_keys( arrahma_eigen_lessen() ) as $key ) {
+        $labels[ $key ] = arrahma_eigen_les_label( $key );
+    }
+
     return $labels;
 }
 
@@ -324,6 +377,11 @@ function arrahma_clamp_cap( int $cap ): int {
 
 /** Standaardcapaciteit zolang er niets is ingesteld: lesgroepen wijken af van kinderen-lesblokken. */
 function arrahma_default_cap_for( string $key ): int {
+    // De capaciteit van een eigen les staat in de les zelf: de instellingenpagina herschrijft
+    // arrahma_slot_caps volledig vanuit zijn eigen tabel, waar eigen lessen niet in staan.
+    $les = arrahma_eigen_les( $key );
+    if ( $les && (int) ( $les['cap'] ?? 0 ) > 0 ) return arrahma_clamp_cap( (int) $les['cap'] );
+    if ( $les ) return ARRAHMA_GROEP_CAP;
     return isset( arrahma_groepen()[ $key ] ) ? ARRAHMA_GROEP_CAP : ARRAHMA_ROOSTER_CAP;
 }
 
@@ -382,6 +440,8 @@ function arrahma_slot_status_labels(): array {
 
 /** Standaardstatus zolang er in Instellingen niets is opgeslagen; per lesgroep in te stellen. */
 function arrahma_default_slot_status( string $key ): string {
+    // Eigen lessen staan niet op het formulier; pas als iemand dat bewust instelt, gaan ze open.
+    if ( arrahma_is_eigen_les( $key ) ) return 'verborgen';
     return arrahma_groepen()[ $key ]['standaard_status'] ?? 'open';
 }
 
@@ -476,11 +536,12 @@ add_action( 'rest_api_init', function () {
 
 /** Of het inschrijfformulier open staat, plus de tekst bij gesloten. Publiek — geen persoonsgegevens. */
 function arrahma_get_form_mode() {
+    $eigen = arrahma_eigen_lessen();
     return rest_ensure_response( [
         'open'    => arrahma_form_is_open(),
         'message' => arrahma_closed_message(),
-        'slots'   => arrahma_slot_statuses(),
-        'caps'    => arrahma_slot_caps(),
+        'slots'   => array_diff_key( arrahma_slot_statuses(), $eigen ),
+        'caps'    => array_diff_key( arrahma_slot_caps(), $eigen ),
     ] );
 }
 
@@ -489,7 +550,9 @@ function arrahma_get_rooster_counts() {
     global $wpdb;
     $table = $wpdb->prefix . ARRAHMA_TABLE;
 
-    $counts = array_fill_keys( array_keys( arrahma_roster_labels() ), 0 );
+    // Eigen lessen staan niet op het formulier; hun namen en aantallen horen dus niet in een
+    // openbaar antwoord thuis.
+    $counts = array_fill_keys( array_keys( array_diff_key( arrahma_roster_labels(), arrahma_eigen_lessen() ) ), 0 );
 
     $rows = $wpdb->get_results( "SELECT rooster, COUNT(*) as cnt FROM {$table} WHERE rooster != '' AND status != 'uitgeschreven' GROUP BY rooster" );
     foreach ( $rows as $row ) {
@@ -2128,6 +2191,9 @@ function arrahma_email_recipients(): array {
 
     $recipients = [];
     foreach ( $rows as $row ) {
+        // Deelnemers aan een eigen les krijgen geen bulkmail: die e-mails gaan over het Arabisch
+        // onderwijs, en "alle doelgroepen" zou ze er anders stilzwijgend bij pakken.
+        if ( arrahma_is_eigen_les( (string) $row->rooster ) ) continue;
         $key = strtolower( trim( $row->email ) );
         if ( ! isset( $recipients[ $key ] ) ) {
             $recipients[ $key ] = [ 'email' => $row->email, 'names' => [], 'rows' => [] ];
@@ -2473,6 +2539,43 @@ add_action( 'admin_menu', function () {
 // ─────────────────────────────────────────────────────────────
 // ADMIN PAGINA
 // ─────────────────────────────────────────────────────────────
+/**
+ * Veldgroepen die je per eigen les kunt aanvinken: [ sleutel => [ label, kolommen ] ].
+ * Naam, groep, status en categorie staan altijd aan — zonder die vier is een rij niet te plaatsen.
+ * Niveau ontbreekt bewust: die lijst is de Arabische lesladder en zegt niets bij een eigen les.
+ */
+function arrahma_eigen_veld_groepen(): array {
+    return [
+        'telefoon'       => [ 'label' => 'Telefoonnummer',  'kolommen' => [ 'telefoon' ] ],
+        'email'          => [ 'label' => 'E-mailadres',     'kolommen' => [ 'email' ] ],
+        'geboortedatum'  => [ 'label' => 'Geboortedatum',   'kolommen' => [ 'geboortedatum' ] ],
+        'adres'          => [ 'label' => 'Adres',           'kolommen' => [ 'adres', 'postcode', 'woonplaats' ] ],
+        'contactpersoon' => [ 'label' => 'Contactpersoon',  'kolommen' => [ 'cp_anders', 'cp_voornaam', 'cp_achternaam', 'cp_telefoon' ] ],
+    ];
+}
+
+/** Kolommen die bij een eigen les horen: de vaste vier plus wat is aangevinkt. */
+function arrahma_eigen_kolommen( array $les ): array {
+    $kolommen = [ 'voornaam', 'achternaam', 'rooster', 'status', 'inschrijving_voor' ];
+    $groepen  = arrahma_eigen_veld_groepen();
+    foreach ( (array) ( $les['velden'] ?? [] ) as $groep ) {
+        if ( isset( $groepen[ $groep ] ) ) {
+            $kolommen = array_merge( $kolommen, $groepen[ $groep ]['kolommen'] );
+        }
+    }
+    return array_values( array_unique( $kolommen ) );
+}
+
+/**
+ * Welke velden horen bij dit lesmoment? Voor een gewone groep alles uit $basis, voor een eigen les
+ * alleen wat die les vraagt. $basis blijft leidend, zodat de bankuitsluiting van /docenten staat.
+ */
+function arrahma_slot_veldprofiel( string $slot, array $basis ): array {
+    $les = arrahma_eigen_les( $slot );
+    if ( ! $les ) return $basis;
+    return array_values( array_intersect( $basis, arrahma_eigen_kolommen( $les ) ) );
+}
+
 /** Velden die handmatig bewerkt mogen worden — systeemvelden (id, groep_id, datum) blijven buiten bereik. */
 function arrahma_editable_fields(): array {
     return [
@@ -2540,8 +2643,19 @@ function arrahma_sla_inschrijving_op( int $id, array $values, array $velden ): a
     } elseif ( $heeft( 'achternaam' ) && trim( (string) ( $values['achternaam'] ?? '' ) ) === '' ) {
         $fouten[] = 'Voornaam en achternaam zijn verplicht.';
     }
-    if ( $heeft( 'email' ) && ! is_email( (string) ( $values['email'] ?? '' ) ) ) {
-        $fouten[] = 'Vul een geldig e-mailadres in.';
+    // Een eigen les hoeft geen e-mailadres te vragen; dan mag het leeg blijven, maar wat er staat
+    // moet wel kloppen. Het rooster uit $values, anders dat van de bestaande rij.
+    $rooster_nu = $heeft( 'rooster' ) ? (string) ( $values['rooster'] ?? '' ) : (string) $wpdb->get_var(
+        $wpdb->prepare( "SELECT rooster FROM {$table} WHERE id = %d", $id )
+    );
+    $email_mag_leeg = arrahma_is_eigen_les( $rooster_nu )
+        && ! in_array( 'email', arrahma_eigen_kolommen( arrahma_eigen_les( $rooster_nu ) ), true );
+
+    if ( $heeft( 'email' ) ) {
+        $adres = (string) ( $values['email'] ?? '' );
+        if ( $adres === '' ? ! $email_mag_leeg : ! is_email( $adres ) ) {
+            $fouten[] = 'Vul een geldig e-mailadres in.';
+        }
     }
     if ( $heeft( 'geboortedatum' ) && (string) ( $values['geboortedatum'] ?? '' ) !== ''
         && ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', (string) $values['geboortedatum'] ) ) {
@@ -3063,7 +3177,13 @@ function arrahma_admin_page() {
 function arrahma_sample_row(): object {
     global $wpdb;
     $table = $wpdb->prefix . ARRAHMA_TABLE;
-    $row   = $wpdb->get_row( "SELECT * FROM {$table} ORDER BY datum_inschrijving DESC LIMIT 1" );
+    // Deelnemers aan een eigen les krijgen geen bulkmail; als voorbeeld in de editor zeggen ze
+    // dus niets — de voorbeeldweergave zou bij hen altijd "geen ontvangers" tonen.
+    $uitsluiten = array_keys( arrahma_eigen_lessen() );
+    $waar       = $uitsluiten
+        ? $wpdb->prepare( 'WHERE rooster NOT IN (' . implode( ',', array_fill( 0, count( $uitsluiten ), '%s' ) ) . ')', $uitsluiten )
+        : '';
+    $row   = $wpdb->get_row( "SELECT * FROM {$table} {$waar} ORDER BY datum_inschrijving DESC LIMIT 1" );
 
     if ( $row ) return $row;
 
@@ -3756,6 +3876,9 @@ function arrahma_settings_page() {
               $groepen  = arrahma_groepen();
               $vorig_ct = null;
               foreach ( arrahma_roster_labels() as $key => $label ) :
+                  // Eigen lessen staan hier niet: ze horen niet op het formulier en hun capaciteit
+                  // wordt bij de les zelf geregeld (Klassen & docenten → Eigen lessen).
+                  if ( arrahma_is_eigen_les( $key ) ) continue;
                   $is_groep = isset( $groepen[ $key ] );
                   $kop      = $is_groep ? ( arrahma_category_labels()[ $groepen[ $key ]['categorie'] ] ?? '' ) : 'Kinderen — lesblokken';
                   $bezet    = arrahma_rooster_count( $key );
@@ -3858,7 +3981,9 @@ function arrahma_dashboard_page() {
     // Bij welke doelgroep hoort elk lesblok/lesgroep? Alles wat geen lesgroep is, is een kinderen-lesblok.
     $rooster_categorie = [];
     foreach ( array_keys( $rooster_labels ) as $rk ) {
-        $rooster_categorie[ $rk ] = arrahma_groepen()[ $rk ]['categorie'] ?? 'kinderen';
+        $rooster_categorie[ $rk ] = arrahma_is_eigen_les( $rk )
+            ? ARRAHMA_EIGEN_CATEGORIE
+            : ( arrahma_groepen()[ $rk ]['categorie'] ?? 'kinderen' );
     }
     ?>
     <div class="wrap">
@@ -4083,6 +4208,10 @@ define( 'ARRAHMA_KLAS_CAP',            'arrahma_klassen_beheren' ); // coördina
 define( 'ARRAHMA_BETALING_CAP',        'arrahma_betaalgegevens' );  // mag de bankgegevens van een leerling inzien
 define( 'ARRAHMA_DOCENT_META',         'arrahma_docent_eenheden' );
 define( 'ARRAHMA_KLASSEN_OPTION',      'arrahma_klassen' );
+define( 'ARRAHMA_EIGEN_OPTION',        'arrahma_eigen_lessen' ); // zelfgemaakte lessen, zie arrahma_eigen_lessen()
+define( 'ARRAHMA_EIGEN_NAAM_MAX',      60 );
+define( 'ARRAHMA_EIGEN_MAX',           30 );   // zoveel eigen lessen mogen er hoogstens zijn
+define( 'ARRAHMA_EIGEN_CATEGORIE',     'eigen_les' );
 define( 'ARRAHMA_VAKANTIES_OPTION',    'arrahma_vakanties' );
 define( 'ARRAHMA_LES_UITZ_OPTION',     'arrahma_les_uitzonderingen' );
 define( 'ARRAHMA_DOCENTEN_URL_OPTION', 'arrahma_docenten_url' );
@@ -4199,6 +4328,7 @@ function arrahma_klasnaam_bezet( string $slot, string $naam, string $negeer = ''
 
 /** Leesbare naam van een lesblok/lesgroep inclusief doelgroep, bijv. "Broeders 17+ · Zondag 09:30–11:00 — Niveau 1…". */
 function arrahma_slot_naam( string $slot ): string {
+    if ( arrahma_is_eigen_les( $slot ) ) return arrahma_roster_label( $slot );
     $groep = arrahma_groepen()[ $slot ] ?? null;
     $doelgroep = $groep ? arrahma_category_short_label( $groep['categorie'] ) : 'Kinderen';
     return $doelgroep . ' · ' . arrahma_roster_label( $slot );
@@ -4383,7 +4513,12 @@ function arrahma_datum_kort( string $datum ): string {
 
 /** ISO-weekdagen (1 = maandag) uit de dag-tekst van een blok/groep; "Zaterdag & zondag" geeft [6, 7]. */
 function arrahma_slot_weekdagen( string $slot ): array {
-    $dag   = strtolower( arrahma_slot_dag_tijd( $slot )['dag'] );
+    return arrahma_weekdagen_uit_tekst( arrahma_slot_dag_tijd( $slot )['dag'] );
+}
+
+/** Weekdagnummers (1 = maandag) die in een stuk tekst genoemd worden, bijv. "Maandag & woensdag". */
+function arrahma_weekdagen_uit_tekst( string $tekst ): array {
+    $dag   = strtolower( $tekst );
     $namen = [ 'maandag' => 1, 'dinsdag' => 2, 'woensdag' => 3, 'donderdag' => 4, 'vrijdag' => 5, 'zaterdag' => 6, 'zondag' => 7 ];
     $uit   = [];
     foreach ( $namen as $naam => $nummer ) {
@@ -4732,6 +4867,8 @@ function arrahma_icoon( string $naam, int $maat = 18 ): string {
 
 /** Doelgroep van een blok/groep, bijv. "Kinderen" of "Broeders 17+". */
 function arrahma_slot_doelgroep( string $slot ): string {
+    $les = arrahma_eigen_les( $slot );
+    if ( $les ) return (string) $les['naam'];
     $groep = arrahma_groepen()[ $slot ] ?? null;
     return $groep ? arrahma_category_short_label( $groep['categorie'] ) : 'Kinderen';
 }
@@ -4750,6 +4887,8 @@ function arrahma_eenheid_weergave( array $eenheid ): array {
         $titel = arrahma_klassen_van_slot( $slot )[ $eenheid['klas'] ] ?? '';
     } elseif ( isset( arrahma_groepen()[ $slot ] ) ) {
         $titel = arrahma_niveau_label( arrahma_groepen()[ $slot ]['niveau'] );
+    } elseif ( arrahma_is_eigen_les( $slot ) ) {
+        $titel = (string) arrahma_eigen_les( $slot )['naam'];
     } else {
         $blok  = arrahma_kinderen_blokken()[ $slot ] ?? [];
         $titel = isset( $blok['blok'] ) ? ucfirst( $blok['blok'] ) : $dt['dag'];
@@ -5009,6 +5148,8 @@ function arrahma_docenten_login( string $basis ): void {
 
 /** Hoofdgroep voor de secties: kinderen, broeders of zusters. */
 function arrahma_slot_hoofdgroep( string $slot ): string {
+    // Een eigen les vormt zijn eigen sectie; de sleutel is meteen de naam van die sectie.
+    if ( arrahma_is_eigen_les( $slot ) ) return $slot;
     $groep = arrahma_groepen()[ $slot ] ?? null;
     if ( ! $groep ) return 'kinderen';
     return strpos( $groep['categorie'], 'broeders' ) === 0 ? 'broeders' : 'zusters';
@@ -5100,9 +5241,18 @@ function arrahma_docenten_overzicht( string $basis, array $eenheden ): void {
         if ( (bool) $a['open'] !== (bool) $b['open'] ) return $a['open'] ? -1 : 1;
         return strcmp( (string) $a['volgende'], (string) $b['volgende'] );
     } );
+    // Drie vaste secties, en daarna één per eigen les die iets te tonen heeft.
     $secties = [ 'kinderen' => [], 'broeders' => [], 'zusters' => [] ];
-    foreach ( $items as $item ) $secties[ arrahma_slot_hoofdgroep( $item['eenheid']['slot'] ) ][] = $item;
     $namen   = [ 'kinderen' => 'Kinderen', 'broeders' => 'Broeders', 'zusters' => 'Zusters' ];
+    foreach ( $items as $item ) {
+        $slot    = $item['eenheid']['slot'];
+        $sleutel = arrahma_slot_hoofdgroep( $slot );
+        if ( ! isset( $secties[ $sleutel ] ) ) {
+            $secties[ $sleutel ] = [];
+            $namen[ $sleutel ]   = arrahma_slot_doelgroep( $slot );
+        }
+        $secties[ $sleutel ][] = $item;
+    }
     $veel    = count( $items ) > 8;
 
     echo '<div class="arr-filters" role="group" aria-label="Filter groepen" id="arr-filters">'
@@ -5116,7 +5266,7 @@ function arrahma_docenten_overzicht( string $basis, array $eenheden ): void {
         $s_open  = count( array_filter( $sectie, function ( $i ) { return (bool) $i['open']; } ) );
         $s_nu    = count( array_filter( $sectie, function ( $i ) { return $i['vandaag']; } ) );
         $uitklap = ! $veel || $s_open || $s_nu; // bij veel groepen: rustige secties dicht
-        echo '<details class="arr-dg"' . ( $uitklap ? ' open' : '' ) . '><summary><b>' . esc_html( $namen[ $sleutel_sectie ] ) . '</b><span>'
+        echo '<details class="arr-dg"' . ( $uitklap ? ' open' : '' ) . '><summary><b>' . esc_html( $namen[ $sleutel_sectie ] ?? '' ) . '</b><span>'
             . count( $sectie ) . ' ' . ( count( $sectie ) === 1 ? 'groep' : 'groepen' )
             . ( $s_open ? ' · <span class="arr-open-tel">' . $s_open . ' open</span>' : '' ) . '</span>' . arrahma_icoon( 'rechts', 18 ) . '</summary>';
         foreach ( $sectie as $item ) {
@@ -6292,26 +6442,47 @@ function arrahma_docenten_beheer_leerling( string $basis, int $id ): void {
 
     $v = function ( string $veld ) use ( $waarden ) { return esc_attr( (string) ( $waarden[ $veld ] ?? '' ) ); };
 
+    // Bij een eigen les vraagt het formulier alleen wat die les nodig heeft.
+    $les     = arrahma_eigen_les( (string) $waarden['rooster'] );
+    $profiel = arrahma_slot_veldprofiel( (string) $waarden['rooster'], arrahma_beheer_velden() );
+    $toont   = function ( string $veld ) use ( $profiel ) { return in_array( $veld, $profiel, true ); };
+
     echo '<div class="arr-inhoud"><form method="post" class="arr-form">' . arrahma_beheer_leerling_velden( $id, 'opslaan' );
 
     echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Leerling</h3><div class="arr-velden">';
     echo '<p class="arr-veld"><label for="arr-f-voornaam">Voornaam</label><input id="arr-f-voornaam" type="text" name="voornaam" value="' . $v( 'voornaam' ) . '" maxlength="100" required></p>';
     echo '<p class="arr-veld"><label for="arr-f-achternaam">Achternaam</label><input id="arr-f-achternaam" type="text" name="achternaam" value="' . $v( 'achternaam' ) . '" maxlength="100" required></p>';
-    echo '<p class="arr-veld"><label for="arr-f-gebdat">Geboortedatum</label><input id="arr-f-gebdat" type="date" name="geboortedatum" value="' . $v( 'geboortedatum' ) . '"></p>';
-    echo '<p class="arr-veld"><label for="arr-f-doelgroep">Doelgroep</label><select id="arr-f-doelgroep" name="inschrijving_voor">';
-    foreach ( arrahma_category_labels() as $cat => $label ) {
-        $actief = in_array( $cat, arrahma_active_categories(), true );
-        if ( ! $actief && (string) $waarden['inschrijving_voor'] !== $cat ) continue;   // oude categorieën alleen tonen als ze gebruikt worden
-        echo '<option value="' . esc_attr( $cat ) . '"' . selected( (string) $waarden['inschrijving_voor'], $cat, false ) . '>' . esc_html( $label ) . '</option>';
+    if ( $toont( 'geboortedatum' ) ) {
+        echo '<p class="arr-veld"><label for="arr-f-gebdat">Geboortedatum</label><input id="arr-f-gebdat" type="date" name="geboortedatum" value="' . $v( 'geboortedatum' ) . '"></p>';
     }
-    echo '</select></p>';
-    echo '<p class="arr-veld"><label for="arr-f-niveau">Niveau</label><select id="arr-f-niveau" name="niveau"><option value="">— geen —</option>';
-    foreach ( arrahma_niveau_labels() as $sleutel => $label ) {
-        echo '<option value="' . esc_attr( $sleutel ) . '"' . selected( (string) $waarden['niveau'], $sleutel, false ) . '>' . esc_html( $label ) . '</option>';
+    if ( $les ) {
+        // De les bepaalt de doelgroep; een keuzelijst zou hier alleen maar verwarren.
+        echo '<input type="hidden" name="inschrijving_voor" value="' . esc_attr( ARRAHMA_EIGEN_CATEGORIE ) . '">';
+    } else {
+        echo '<p class="arr-veld"><label for="arr-f-doelgroep">Doelgroep</label><select id="arr-f-doelgroep" name="inschrijving_voor">';
+        foreach ( arrahma_category_labels() as $cat => $label ) {
+            $actief = in_array( $cat, arrahma_active_categories(), true );
+            if ( ! $actief && (string) $waarden['inschrijving_voor'] !== $cat ) continue;   // oude categorieën alleen tonen als ze gebruikt worden
+            echo '<option value="' . esc_attr( $cat ) . '"' . selected( (string) $waarden['inschrijving_voor'], $cat, false ) . '>' . esc_html( $label ) . '</option>';
+        }
+        echo '</select></p>';
     }
-    echo '</select></p>';
-    echo '<p class="arr-veld"><label for="arr-f-rooster">Groep / lesmoment</label><select id="arr-f-rooster" name="rooster">';
+    if ( $toont( 'niveau' ) ) {
+        echo '<p class="arr-veld"><label for="arr-f-niveau">Niveau</label><select id="arr-f-niveau" name="niveau"><option value="">— geen —</option>';
+        foreach ( arrahma_niveau_labels() as $sleutel => $label ) {
+            echo '<option value="' . esc_attr( $sleutel ) . '"' . selected( (string) $waarden['niveau'], $sleutel, false ) . '>' . esc_html( $label ) . '</option>';
+        }
+        echo '</select></p>';
+    }
     $huidig = (string) $waarden['rooster'];
+    if ( $les ) {
+        // Verhuizen gaat via "Verplaatsen naar…" op de leerlingenlijst: een formulier met de velden
+        // van déze les mag niemand in een groep zetten die andere velden verwacht.
+        echo '<input type="hidden" name="rooster" value="' . esc_attr( $huidig ) . '">'
+            . '<p class="arr-veld"><span class="arr-vast-label">Les</span>'
+            . '<span class="arr-vast">' . esc_html( arrahma_roster_label( $huidig ) ) . '</span></p>';
+    } else {
+    echo '<p class="arr-veld"><label for="arr-f-rooster">Groep / lesmoment</label><select id="arr-f-rooster" name="rooster">';
     echo '<option value=""' . selected( $huidig, '', false ) . '>— nog geen groep —</option>';
     foreach ( $slots as $sleutel => $label ) {
         $bezet = arrahma_rooster_count( $sleutel, $id );
@@ -6323,6 +6494,8 @@ function arrahma_docenten_beheer_leerling( string $basis, int $id ): void {
         echo '<option value="' . esc_attr( $huidig ) . '" selected>' . esc_html( arrahma_roster_label( $huidig ) ) . '</option>';
     }
     echo '</select></p>';
+    }
+
     echo '<p class="arr-veld"><label for="arr-f-status">Status</label><select id="arr-f-status" name="status">';
     foreach ( arrahma_statussen() as $status ) {
         echo '<option value="' . esc_attr( $status ) . '"' . selected( (string) $waarden['status'], $status, false ) . '>' . esc_html( arrahma_status_label( $status ) ) . '</option>';
@@ -6330,21 +6503,33 @@ function arrahma_docenten_beheer_leerling( string $basis, int $id ): void {
     echo '</select></p>';
     echo '</div></section>';
 
-    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Contact</h3><div class="arr-velden">';
-    echo '<p class="arr-veld"><label for="arr-f-email">E-mailadres</label><input id="arr-f-email" type="email" name="email" value="' . $v( 'email' ) . '" maxlength="150" required></p>';
-    echo '<p class="arr-veld"><label for="arr-f-tel">Telefoon</label><input id="arr-f-tel" type="tel" name="telefoon" value="' . $v( 'telefoon' ) . '" maxlength="30"></p>';
-    echo '<p class="arr-veld"><label for="arr-f-adres">Adres</label><input id="arr-f-adres" type="text" name="adres" value="' . $v( 'adres' ) . '" maxlength="200"></p>';
-    echo '<p class="arr-veld"><label for="arr-f-postcode">Postcode</label><input id="arr-f-postcode" type="text" name="postcode" value="' . $v( 'postcode' ) . '" maxlength="10"></p>';
-    echo '<p class="arr-veld"><label for="arr-f-plaats">Woonplaats</label><input id="arr-f-plaats" type="text" name="woonplaats" value="' . $v( 'woonplaats' ) . '" maxlength="100"></p>';
-    echo '</div></section>';
+    $contact = array_filter( [ 'email', 'telefoon', 'adres', 'postcode', 'woonplaats' ], $toont );
+    if ( $contact ) {
+        echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Contact</h3><div class="arr-velden">';
+        if ( $toont( 'email' ) ) {
+            // Verplicht zolang de les erom vraagt; bij een eigen les zonder e-mail staat het veld er niet.
+            echo '<p class="arr-veld"><label for="arr-f-email">E-mailadres</label><input id="arr-f-email" type="email" name="email" value="' . $v( 'email' ) . '" maxlength="150" required></p>';
+        }
+        if ( $toont( 'telefoon' ) ) {
+            echo '<p class="arr-veld"><label for="arr-f-tel">Telefoon</label><input id="arr-f-tel" type="tel" name="telefoon" value="' . $v( 'telefoon' ) . '" maxlength="30"></p>';
+        }
+        if ( $toont( 'adres' ) ) {
+            echo '<p class="arr-veld"><label for="arr-f-adres">Adres</label><input id="arr-f-adres" type="text" name="adres" value="' . $v( 'adres' ) . '" maxlength="200"></p>';
+            echo '<p class="arr-veld"><label for="arr-f-postcode">Postcode</label><input id="arr-f-postcode" type="text" name="postcode" value="' . $v( 'postcode' ) . '" maxlength="10"></p>';
+            echo '<p class="arr-veld"><label for="arr-f-plaats">Woonplaats</label><input id="arr-f-plaats" type="text" name="woonplaats" value="' . $v( 'woonplaats' ) . '" maxlength="100"></p>';
+        }
+        echo '</div></section>';
+    }
 
-    echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Contactpersoon</h3>'
-        . '<label class="arr-aan"><input type="checkbox" name="cp_anders" value="1"' . checked( ! empty( $waarden['cp_anders'] ), true, false ) . '> Iemand anders is het aanspreekpunt</label>'
-        . '<div class="arr-velden">'
-        . '<p class="arr-veld"><label for="arr-f-cpv">Voornaam</label><input id="arr-f-cpv" type="text" name="cp_voornaam" value="' . $v( 'cp_voornaam' ) . '" maxlength="100"></p>'
-        . '<p class="arr-veld"><label for="arr-f-cpa">Achternaam</label><input id="arr-f-cpa" type="text" name="cp_achternaam" value="' . $v( 'cp_achternaam' ) . '" maxlength="100"></p>'
-        . '<p class="arr-veld"><label for="arr-f-cpt">Telefoon</label><input id="arr-f-cpt" type="tel" name="cp_telefoon" value="' . $v( 'cp_telefoon' ) . '" maxlength="30"></p>'
-        . '</div></section>';
+    if ( $toont( 'cp_anders' ) ) {
+        echo '<section class="arr-kaart"><h3 class="arr-kaart-kop">Contactpersoon</h3>'
+            . '<label class="arr-aan"><input type="checkbox" name="cp_anders" value="1"' . checked( ! empty( $waarden['cp_anders'] ), true, false ) . '> Iemand anders is het aanspreekpunt</label>'
+            . '<div class="arr-velden">'
+            . '<p class="arr-veld"><label for="arr-f-cpv">Voornaam</label><input id="arr-f-cpv" type="text" name="cp_voornaam" value="' . $v( 'cp_voornaam' ) . '" maxlength="100"></p>'
+            . '<p class="arr-veld"><label for="arr-f-cpa">Achternaam</label><input id="arr-f-cpa" type="text" name="cp_achternaam" value="' . $v( 'cp_achternaam' ) . '" maxlength="100"></p>'
+            . '<p class="arr-veld"><label for="arr-f-cpt">Telefoon</label><input id="arr-f-cpt" type="tel" name="cp_telefoon" value="' . $v( 'cp_telefoon' ) . '" maxlength="30"></p>'
+            . '</div></section>';
+    }
 
     // Vaste balk onderaan: op een telefoon is het formulier langer dan het scherm.
     echo '<div class="arr-opslaanbalk"><span class="arr-sub">' . ( $nieuw ? 'Nieuwe inschrijving' : 'Inschrijving #' . $id ) . '</span>'
@@ -6407,7 +6592,18 @@ function arrahma_verwerk_beheer_leerling_post(): void {
 
     if ( $actie !== 'opslaan' ) $klaar( [ false, 'Onbekende actie.' ], $id );
 
-    $velden  = arrahma_beheer_velden();
+    // Welke velden stonden er op het getoonde formulier, en welke horen bij de groep waar hij heen
+    // gaat? Alleen de doorsnede wordt geschreven. $velden is namelijk óók de kolomlijst van de
+    // UPDATE, en de lus hieronder maakt voor elk ontbrekend veld een lege waarde: zonder die
+    // doorsnede wist een opslag precies de velden die niet op het formulier stonden.
+    $basis    = arrahma_beheer_velden();
+    $getoond  = $id > 0 ? (string) ( $rij->rooster ?? '' ) : (string) sanitize_key( wp_unslash( $_POST['rooster'] ?? '' ) );
+    $doel_ruw = (string) sanitize_key( wp_unslash( $_POST['rooster'] ?? '' ) );
+    $velden   = array_values( array_intersect(
+        arrahma_slot_veldprofiel( $getoond, $basis ),
+        arrahma_slot_veldprofiel( $doel_ruw, $basis )
+    ) );
+
     $waarden = [];
     foreach ( $velden as $veld ) {
         $waarden[ $veld ] = ( $veld === 'cp_anders' )
@@ -6416,7 +6612,7 @@ function arrahma_verwerk_beheer_leerling_post(): void {
     }
 
     // Een coördinator mag alleen binnen zijn eigen blokken plaatsen; het bestuur mag ook "nog geen groep".
-    $doel = (string) $waarden['rooster'];
+    $doel = (string) ( $waarden['rooster'] ?? '' );
     if ( $doel !== '' && ! isset( $slots[ $doel ] ) ) {
         $klaar( [ false, 'Je mag geen leerlingen in die groep zetten.' ], $id );
     }
@@ -6693,7 +6889,9 @@ function arrahma_docenten_leerling( string $basis, int $id, string $sleutel ): v
     if ( $rij->email )    $gegevens['E-mail']   = [ 'mail', $rij->email ];
     $gegevens['Adres']         = trim( $rij->adres . ', ' . $rij->postcode . ' ' . $rij->woonplaats, ', ' );
     $gegevens['Geboortedatum'] = $rij->geboortedatum ? arrahma_format_date( $rij->geboortedatum ) : '';
-    $gegevens['Doelgroep']     = arrahma_category_labels()[ $rij->inschrijving_voor ] ?? $rij->inschrijving_voor;
+    $gegevens['Doelgroep']     = arrahma_is_eigen_les( $slot )
+        ? arrahma_slot_doelgroep( $slot )
+        : ( arrahma_category_labels()[ $rij->inschrijving_voor ] ?? $rij->inschrijving_voor );
     $gegevens['Lesmoment']     = arrahma_roster_label( $slot );
     if ( arrahma_mag_betaalgegevens() ) {
         $gegevens['Rekeningnummer']      = (string) $rij->rekeningnummer;
@@ -7246,7 +7444,8 @@ body.arr-spot-open{overflow:hidden}
 .arr-doc .arr-lrij.is-uit .arr-lnaam b{color:var(--muted);text-decoration:line-through}
 .arr-doc .arr-velden{display:grid;gap:10px}
 .arr-doc .arr-veld{display:grid;gap:4px;margin:0}
-.arr-doc .arr-veld label{font-size:.76rem;font-weight:800;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
+.arr-doc .arr-veld label,.arr-doc .arr-vast-label{font-size:.76rem;font-weight:800;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
+.arr-doc .arr-vast{display:block;min-height:44px;padding:10px 0 0;font-weight:600}
 .arr-doc .arr-veld input,.arr-doc .arr-veld select{font:inherit;min-height:44px;padding:0 14px;border:1.5px solid #d5dadb;border-radius:14px;background:#fff;color:var(--inkt);width:100%}
 .arr-doc .arr-veld input:focus-visible,.arr-doc .arr-veld select:focus-visible{outline:3px solid rgba(219,159,48,.5);outline-offset:2px}
 .arr-doc .arr-aan{display:flex;align-items:center;gap:10px;font-size:.9rem;min-height:44px}
@@ -7552,6 +7751,103 @@ function arrahma_klassen_actie( string $actie ): array {
             }
             return [ true, $gedaan . ' leerling' . ( $gedaan === 1 ? '' : 'en' ) . ' verplaatst naar ' . arrahma_roster_label( $doel ) . '.' ];
 
+        case 'les_toevoegen':
+        case 'les_opslaan': {
+            $nieuw   = ( $actie === 'les_toevoegen' );
+            $lessen  = arrahma_eigen_lessen();
+            $slot    = $nieuw ? '' : sanitize_key( wp_unslash( $_POST['les'] ?? '' ) );
+            if ( ! $nieuw && ! isset( $lessen[ $slot ] ) ) return [ false, 'Les niet gevonden.' ];
+            if ( $nieuw && count( $lessen ) >= ARRAHMA_EIGEN_MAX ) {
+                return [ false, 'Er zijn al ' . (int) ARRAHMA_EIGEN_MAX . ' eigen lessen.' ];
+            }
+
+            $n   = $naam( 'naam' );
+            $dag = $post( 'dag' );
+            if ( $n === '' || $dag === '' ) return [ false, 'Vul een naam en een lesdag in.' ];
+            if ( arrahma_eigen_naam_bezet( $n, $slot ) ) return [ false, 'Er bestaat al een les met de naam "' . $n . '".' ];
+
+            // De lesdagen worden uit deze tekst afgeleid; zonder herkenbare dag heeft de les er geen.
+            $weekdagen = arrahma_weekdagen_uit_tekst( $dag );
+            if ( ! $weekdagen ) {
+                return [ false, 'Schrijf de lesdag voluit, bijvoorbeeld "Zaterdag" of "Maandag & woensdag". Anders weet het systeem niet wanneer er les is.' ];
+            }
+
+            $gekozen = isset( $_POST['velden'] ) && is_array( $_POST['velden'] ) ? array_map( 'sanitize_key', wp_unslash( $_POST['velden'] ) ) : [];
+            $gekozen = array_values( array_intersect( array_keys( arrahma_eigen_veld_groepen() ), $gekozen ) );
+            $cap     = arrahma_clamp_cap( (int) $post( 'cap' ) ?: ARRAHMA_GROEP_CAP );
+            $bevestigd = ! empty( $_POST['bevestig'] );
+
+            if ( ! $nieuw ) {
+                // Verzet je de dag, dan vallen bestaande aanwezigheidsregels er misschien buiten.
+                $kwijt = arrahma_eigen_aanwezigheid_buiten_dagen( $slot, $weekdagen );
+                if ( $kwijt > 0 && ! $bevestigd ) {
+                    return [ false, $kwijt . ' aanwezigheidsregel(s) vallen buiten deze lesdag(en) en verdwijnen uit de lijsten (ze blijven wel bewaard). Zet het vinkje aan om door te gaan.' ];
+                }
+                // Een veldgroep uitvinken waar al gegevens in staan: melden, niet wissen.
+                $verdwenen = array_values( array_diff( (array) $lessen[ $slot ]['velden'], $gekozen ) );
+                $met_data  = $verdwenen ? arrahma_eigen_aantal_met_gegevens( $slot, $verdwenen ) : 0;
+                if ( $met_data > 0 && ! $bevestigd ) {
+                    return [ false, 'Bij ' . $met_data . ' deelnemer(s) staan gegevens in een veld dat je uitvinkt. Ze blijven bewaard maar zijn niet meer zichtbaar. Zet het vinkje aan om door te gaan.' ];
+                }
+            }
+
+            $record = [
+                'naam'   => $n,
+                'dag'    => $dag,
+                'tijd'   => $post( 'tijd' ),
+                'velden' => $gekozen,
+                'cap'    => $cap,
+                'actief' => $nieuw ? true : ! empty( $lessen[ $slot ]['actief'] ),
+            ];
+
+            $opgeslagen = get_option( ARRAHMA_EIGEN_OPTION, [] );
+            if ( ! is_array( $opgeslagen ) ) $opgeslagen = [];
+            if ( $nieuw ) {
+                $slot = 'eigen_' . substr( md5( uniqid( '', true ) ), 0, 10 );
+            } else {
+                $record = array_merge( $opgeslagen[ $slot ] ?? [], $record );
+            }
+            $opgeslagen[ $slot ] = $record;
+            update_option( ARRAHMA_EIGEN_OPTION, $opgeslagen, false );
+
+            return [ true, $nieuw
+                ? 'Les "' . $n . '" aangemaakt. Koppel er een docent aan bij Docenten, en voeg deelnemers toe via Beheer op de docentenpagina.'
+                : 'Les "' . $n . '" opgeslagen.' ];
+        }
+
+        case 'les_archiveren':
+        case 'les_heractiveren': {
+            $slot   = sanitize_key( wp_unslash( $_POST['les'] ?? '' ) );
+            $lessen = get_option( ARRAHMA_EIGEN_OPTION, [] );
+            if ( ! is_array( $lessen ) || ! isset( $lessen[ $slot ] ) ) return [ false, 'Les niet gevonden.' ];
+            $lessen[ $slot ]['actief'] = ( $actie === 'les_heractiveren' );
+            update_option( ARRAHMA_EIGEN_OPTION, $lessen, false );
+            return [ true, $actie === 'les_heractiveren'
+                ? 'Les weer in gebruik.'
+                : 'Les gearchiveerd: hij blijft bestaan met zijn deelnemers en aanwezigheid, maar verdwijnt uit de keuzelijsten.' ];
+        }
+
+        case 'les_verwijderen': {
+            $slot   = sanitize_key( wp_unslash( $_POST['les'] ?? '' ) );
+            $lessen = get_option( ARRAHMA_EIGEN_OPTION, [] );
+            if ( ! is_array( $lessen ) || ! isset( $lessen[ $slot ] ) ) return [ false, 'Les niet gevonden.' ];
+
+            $deelnemers = arrahma_eigen_aantal_leerlingen( $slot );
+            if ( $deelnemers > 0 ) {
+                return [ false, 'Er zitten nog ' . $deelnemers . ' deelnemer(s) in deze les. Verplaats of verwijder ze eerst, of archiveer de les.' ];
+            }
+            $aanwezigheid = arrahma_eigen_aantal_aanwezigheid( $slot );
+            if ( $aanwezigheid > 0 ) {
+                return [ false, 'Er staan nog ' . $aanwezigheid . ' aanwezigheidsregel(s) op deze les. Archiveer hem, of laat het bestuur de aanwezigheid eerst opruimen.' ];
+            }
+
+            $naam_was = (string) ( $lessen[ $slot ]['naam'] ?? '' );
+            unset( $lessen[ $slot ] );
+            update_option( ARRAHMA_EIGEN_OPTION, $lessen, false );
+            arrahma_eigen_opruimen( $slot );
+            return [ true, 'Les "' . $naam_was . '" verwijderd.' ];
+        }
+
         case 'vakantie_toevoegen':
             $n   = $naam( 'naam' );
             $van = $post( 'van' );
@@ -7639,7 +7935,7 @@ function arrahma_klassen_post(): void {
 function arrahma_klassen_page(): void {
     if ( ! current_user_can( 'manage_options' ) ) return;
 
-    $tabs = [ 'klassen' => 'Klassen', 'docenten' => 'Docenten', 'rooster' => 'Lesrooster & vakanties' ];
+    $tabs = [ 'klassen' => 'Klassen', 'docenten' => 'Docenten', 'eigen' => 'Eigen lessen', 'rooster' => 'Lesrooster & vakanties' ];
     $tab  = sanitize_key( $_GET['tab'] ?? 'klassen' );
     if ( ! isset( $tabs[ $tab ] ) ) $tab = 'klassen';
 
@@ -7671,6 +7967,7 @@ function arrahma_klassen_page(): void {
         <?php
         if ( $tab === 'klassen' ) arrahma_klassen_tab_klassen();
         if ( $tab === 'docenten' ) arrahma_klassen_tab_docenten();
+        if ( $tab === 'eigen' ) arrahma_klassen_tab_eigen();
         if ( $tab === 'rooster' ) arrahma_klassen_tab_rooster();
         ?>
       </div>
@@ -7773,6 +8070,208 @@ function arrahma_klassen_tab_docenten(): void {
         echo '</div></fieldset>';
     }
     echo '<p><button class="button button-primary">Koppelingen opslaan</button></p></form>';
+}
+
+// ── Eigen lessen: helpers voor het beheerscherm ──────────────
+
+/** Is deze lesnaam al in gebruik? Vergelijkt los van hoofdletters en dubbele spaties. */
+function arrahma_eigen_naam_bezet( string $naam, string $negeer = '' ): bool {
+    $sleutel = arrahma_klasnaam_sleutel( $naam );
+    foreach ( arrahma_eigen_lessen() as $id => $les ) {
+        if ( (string) $id === $negeer ) continue;
+        if ( arrahma_klasnaam_sleutel( (string) $les['naam'] ) === $sleutel ) return true;
+    }
+    // Ook niet gelijk aan een bestaand lesblok of een lesgroep: anders zijn ze niet uit elkaar te houden.
+    foreach ( arrahma_roster_labels() as $id => $label ) {
+        if ( isset( arrahma_eigen_lessen()[ $id ] ) ) continue;
+        if ( arrahma_klasnaam_sleutel( $label ) === $sleutel ) return true;
+    }
+    return false;
+}
+
+/** Hoeveel inschrijvingen (elke status) horen bij deze les? */
+function arrahma_eigen_aantal_leerlingen( string $slot ): int {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $slot ) );
+}
+
+/** Hoeveel aanwezigheidsrijen horen bij deze les? */
+function arrahma_eigen_aantal_aanwezigheid( string $slot ): int {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $slot ) );
+}
+
+/**
+ * Aanwezigheid die buiten de nieuwe lesdagen zou vallen. Lesdagen worden uit de dagtekst afgeleid,
+ * dus na het verzetten van een dag verdwijnen die rijen uit presentielijst, kalender en overzicht —
+ * ze blijven wel in de database staan.
+ */
+function arrahma_eigen_aanwezigheid_buiten_dagen( string $slot, array $weekdagen ): int {
+    global $wpdb;
+    if ( ! $weekdagen ) return arrahma_eigen_aantal_aanwezigheid( $slot );
+    $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    $lijst = implode( ',', array_map( 'intval', $weekdagen ) );
+    return (int) $wpdb->get_var( $wpdb->prepare(
+        "SELECT COUNT(*) FROM {$table} WHERE rooster = %s AND ( WEEKDAY(lesdatum) + 1 ) NOT IN ({$lijst})",
+        $slot
+    ) );
+}
+
+/** Leerlingen van deze les met gegevens in een veldgroep die op het punt staat te verdwijnen. */
+function arrahma_eigen_aantal_met_gegevens( string $slot, array $groepen ): int {
+    global $wpdb;
+    $table    = $wpdb->prefix . ARRAHMA_TABLE;
+    $bekend   = arrahma_eigen_veld_groepen();
+    $kolommen = [];
+    foreach ( $groepen as $groep ) {
+        foreach ( $bekend[ $groep ]['kolommen'] ?? [] as $kolom ) {
+            if ( $kolom === 'cp_anders' ) continue;            // vinkje zegt niets over ingevulde gegevens
+            $kolommen[] = $kolom;
+        }
+    }
+    if ( ! $kolommen ) return 0;
+
+    $delen = [];
+    foreach ( array_unique( $kolommen ) as $kolom ) {
+        $delen[] = "( {$kolom} IS NOT NULL AND {$kolom} != '' )";
+    }
+    return (int) $wpdb->get_var( $wpdb->prepare(
+        "SELECT COUNT(*) FROM {$table} WHERE rooster = %s AND ( " . implode( ' OR ', $delen ) . " )",
+        $slot
+    ) );
+}
+
+/** Haalt een eigen les uit alle plekken waar hij als roostersleutel kan staan. */
+function arrahma_eigen_opruimen( string $slot ): void {
+    $klassen = arrahma_klassen();
+    foreach ( $klassen as $id => $klas ) {
+        if ( ( $klas['slot'] ?? '' ) === $slot ) unset( $klassen[ $id ] );
+    }
+    update_option( ARRAHMA_KLASSEN_OPTION, $klassen, false );
+
+    $vakanties = arrahma_vakanties();
+    foreach ( $vakanties as $i => $vakantie ) {
+        if ( empty( $vakantie['slots'] ) ) continue;
+        $over = array_values( array_diff( (array) $vakantie['slots'], [ $slot ] ) );
+        // Gold de vakantie alleen voor deze les, dan heeft hij geen betekenis meer.
+        if ( ! $over ) { unset( $vakanties[ $i ] ); continue; }
+        $vakanties[ $i ]['slots'] = $over;
+    }
+    update_option( ARRAHMA_VAKANTIES_OPTION, array_values( $vakanties ), false );
+
+    $uitzonderingen = get_option( ARRAHMA_LES_UITZ_OPTION, [] );
+    if ( is_array( $uitzonderingen ) && isset( $uitzonderingen[ $slot ] ) ) {
+        unset( $uitzonderingen[ $slot ] );
+        update_option( ARRAHMA_LES_UITZ_OPTION, $uitzonderingen, false );
+    }
+
+    foreach ( [ ARRAHMA_SLOT_CAP_OPTION, ARRAHMA_SLOT_STATUS_OPTION ] as $optie ) {
+        $waarden = get_option( $optie, [] );
+        if ( is_array( $waarden ) && isset( $waarden[ $slot ] ) ) {
+            unset( $waarden[ $slot ] );
+            update_option( $optie, $waarden );
+        }
+    }
+
+    foreach ( get_users( [ 'role' => ARRAHMA_DOCENT_ROLE, 'fields' => 'ID' ] ) as $user_id ) {
+        $eenheden = get_user_meta( (int) $user_id, ARRAHMA_DOCENT_META, true );
+        if ( ! is_array( $eenheden ) || ! in_array( $slot, $eenheden, true ) ) continue;
+        update_user_meta( (int) $user_id, ARRAHMA_DOCENT_META, array_values( array_diff( $eenheden, [ $slot ] ) ) );
+    }
+}
+
+// ── Eigen lessen: het tabblad ────────────────────────────────
+
+function arrahma_klassen_tab_eigen(): void {
+    $lessen = arrahma_eigen_lessen();
+    $kaart  = 'background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1rem 1.25rem;margin-bottom:1rem';
+
+    echo '<p style="color:#666;max-width:760px">Een <strong>eigen les</strong> is een les die niet in het Arabisch onderwijs past — '
+        . 'bijvoorbeeld een Qur\'an muraja\'a-les waar je alleen namen en telefoonnummers bijhoudt. Hij werkt verder als elke andere groep: '
+        . 'je kunt er klassen in maken, aanwezigheid bijhouden, vakanties op zetten en docenten aan koppelen (tabblad <em>Docenten</em>).<br>'
+        . 'Deelnemers voeg je met de hand toe via <strong>Beheer</strong> op de docentenpagina; eigen lessen staan niet op het inschrijfformulier.</p>';
+
+    foreach ( $lessen as $slot => $les ) {
+        $aantal  = arrahma_eigen_aantal_leerlingen( $slot );
+        $aanwez  = arrahma_eigen_aantal_aanwezigheid( $slot );
+        $dagen   = arrahma_slot_weekdagen( $slot );
+        $actief  = ! empty( $les['actief'] );
+
+        echo '<div style="' . $kaart . ( $actief ? '' : ';opacity:.65' ) . '">'
+            . arrahma_klassen_form_open( 'les_opslaan' )
+            . '<input type="hidden" name="les" value="' . esc_attr( $slot ) . '">'
+            . '<h2 style="margin:0 0 .75rem;font-size:1.05rem">' . esc_html( $les['naam'] )
+            . ( $actief ? '' : ' <span style="color:#a06800;font-weight:400">· gearchiveerd</span>' )
+            . ' <span style="color:#888;font-weight:400">· ' . (int) $aantal . ' ' . ( $aantal === 1 ? 'deelnemer' : 'deelnemers' )
+            . ' · ' . (int) $aanwez . ' aanwezigheidsregels</span></h2>';
+
+        echo '<table class="form-table" style="margin:0"><tbody>'
+            . '<tr><th scope="row" style="width:160px"><label>Naam</label></th><td>'
+            . '<input type="text" name="naam" value="' . esc_attr( $les['naam'] ) . '" maxlength="' . (int) ARRAHMA_EIGEN_NAAM_MAX . '" class="regular-text" required></td></tr>'
+            . '<tr><th scope="row"><label>Lesdag(en)</label></th><td>'
+            . '<input type="text" name="dag" value="' . esc_attr( $les['dag'] ?? '' ) . '" maxlength="60" class="regular-text" required>'
+            . '<p class="description">Schrijf de dag voluit, bijv. <code>Zaterdag</code> of <code>Maandag &amp; woensdag</code>. '
+            . 'Hieruit volgt op welke dagen er les is.' . ( $dagen ? '' : ' <strong style="color:#d32f2f">Nu herkent het systeem geen enkele lesdag.</strong>' ) . '</p></td></tr>'
+            . '<tr><th scope="row"><label>Tijd</label></th><td>'
+            . '<input type="text" name="tijd" value="' . esc_attr( $les['tijd'] ?? '' ) . '" maxlength="20" class="regular-text" placeholder="09:00–11:00"></td></tr>'
+            . '<tr><th scope="row"><label>Max. deelnemers</label></th><td>'
+            . '<input type="number" name="cap" value="' . (int) arrahma_cap_for( $slot ) . '" min="' . (int) ARRAHMA_CAP_MIN . '" max="' . (int) ARRAHMA_CAP_MAX . '" step="1"></td></tr>'
+            . '<tr><th scope="row">Gegevens die je bijhoudt</th><td>';
+
+        echo '<p class="description" style="margin:0 0 .5rem">Voor- en achternaam worden altijd gevraagd.</p>';
+        foreach ( arrahma_eigen_veld_groepen() as $groep => $info ) {
+            $aan = in_array( $groep, (array) $les['velden'], true );
+            echo '<label style="display:inline-block;margin-right:1.25rem"><input type="checkbox" name="velden[]" value="' . esc_attr( $groep ) . '"'
+                . checked( $aan, true, false ) . '> ' . esc_html( $info['label'] ) . '</label>';
+        }
+        echo '<p class="description">Uitvinken verbergt een veld; al ingevulde gegevens blijven bewaard.</p>';
+        echo '</td></tr></tbody></table>';
+
+        echo '<p style="margin:.75rem 0 0"><label style="color:#666;font-size:.9rem">'
+            . '<input type="checkbox" name="bevestig" value="1"> Ja, ik weet het zeker (nodig als er gegevens of aanwezigheid in het geding zijn)</label></p>';
+        echo '<p style="margin:.75rem 0 0"><button class="button button-primary">Opslaan</button></p></form>';
+
+        echo '<p style="margin:.75rem 0 0;display:flex;gap:.5rem;flex-wrap:wrap">';
+        echo arrahma_klassen_form_open( $actief ? 'les_archiveren' : 'les_heractiveren', ' style="display:inline"' )
+            . '<input type="hidden" name="les" value="' . esc_attr( $slot ) . '">'
+            . '<button class="button">' . ( $actief ? 'Archiveren' : 'Weer in gebruik nemen' ) . '</button></form>';
+        echo arrahma_klassen_form_open( 'les_verwijderen', ' style="display:inline" onsubmit="return confirm(\'Deze les verwijderen? Dit kan alleen als er geen deelnemers en geen aanwezigheid meer zijn.\')"' )
+            . '<input type="hidden" name="les" value="' . esc_attr( $slot ) . '">'
+            . '<button class="button" style="color:#d32f2f;border-color:#d32f2f">Verwijderen</button></form>';
+        echo '</p>';
+
+        if ( $aantal > 0 ) {
+            echo '<p class="description" style="margin:.5rem 0 0">Er zitten nog deelnemers in deze les; verwijderen kan pas als ze eruit zijn. '
+                . 'Archiveren kan wel: de les blijft dan bestaan, maar verdwijnt uit de keuzelijsten.</p>';
+        }
+        echo '</div>';
+    }
+
+    if ( count( $lessen ) >= ARRAHMA_EIGEN_MAX ) {
+        echo '<p><em>Het maximum van ' . (int) ARRAHMA_EIGEN_MAX . ' eigen lessen is bereikt.</em></p>';
+        return;
+    }
+
+    echo '<div style="' . $kaart . '"><h2 style="margin:0 0 .75rem;font-size:1.05rem">Nieuwe les</h2>'
+        . arrahma_klassen_form_open( 'les_toevoegen' )
+        . '<table class="form-table" style="margin:0"><tbody>'
+        . '<tr><th scope="row" style="width:160px"><label for="eigen-naam">Naam</label></th><td>'
+        . '<input id="eigen-naam" type="text" name="naam" maxlength="' . (int) ARRAHMA_EIGEN_NAAM_MAX . '" class="regular-text" placeholder="Bijv. Qur\'an muraja\'a" required></td></tr>'
+        . '<tr><th scope="row"><label for="eigen-dag">Lesdag(en)</label></th><td>'
+        . '<input id="eigen-dag" type="text" name="dag" maxlength="60" class="regular-text" placeholder="Zaterdag" required></td></tr>'
+        . '<tr><th scope="row"><label for="eigen-tijd">Tijd</label></th><td>'
+        . '<input id="eigen-tijd" type="text" name="tijd" maxlength="20" class="regular-text" placeholder="09:00–11:00"></td></tr>'
+        . '<tr><th scope="row"><label for="eigen-cap">Max. deelnemers</label></th><td>'
+        . '<input id="eigen-cap" type="number" name="cap" value="' . (int) ARRAHMA_GROEP_CAP . '" min="' . (int) ARRAHMA_CAP_MIN . '" max="' . (int) ARRAHMA_CAP_MAX . '" step="1"></td></tr>'
+        . '<tr><th scope="row">Gegevens die je bijhoudt</th><td>';
+    foreach ( arrahma_eigen_veld_groepen() as $groep => $info ) {
+        echo '<label style="display:inline-block;margin-right:1.25rem"><input type="checkbox" name="velden[]" value="' . esc_attr( $groep ) . '"'
+            . checked( $groep === 'telefoon', true, false ) . '> ' . esc_html( $info['label'] ) . '</label>';
+    }
+    echo '</td></tr></tbody></table>'
+        . '<p style="margin:.75rem 0 0"><button class="button button-primary">Les toevoegen</button></p></form></div>';
 }
 
 function arrahma_klassen_tab_rooster(): void {
