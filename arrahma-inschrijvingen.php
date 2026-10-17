@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.25.0
+ * Version:     1.26.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.25.0' );
+define( 'ARRAHMA_VERSION',     '1.26.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -38,6 +38,11 @@ define( 'ARRAHMA_SLOT_STATUS_OPTION',    'arrahma_slot_status' );
 
 // Capaciteit per lesblok/lesgroep: [ sleutel => aantal ]. Ontbrekend = standaard hierboven.
 define( 'ARRAHMA_SLOT_CAP_OPTION',       'arrahma_slot_caps' );
+
+// Het lesrooster zelf: [ 'blokken' => [ sleutel => record ], 'groepen' => [ sleutel => record ] ].
+// Ontbreekt de optie, dan gelden de standaarden uit arrahma_standaard_blokken() en
+// arrahma_standaard_groepen(); de optie wissen is dus de reset naar die standaard.
+define( 'ARRAHMA_ROOSTER_OPTION',        'arrahma_rooster' );
 
 // Startdatum van het lesjaar, zoals genoemd in de plaatsingsmail voor kinderen.
 // Dit is de terugval; per doelgroep in te stellen onder Inschrijvingen → Instellingen.
@@ -242,9 +247,11 @@ function arrahma_niveau_labels(): array {
  *                         Op dit moment door geen enkele groep gebruikt: Niveau 5 loopt sinds
  *                         2026-08-31 via een toegangslink. Het mechanisme blijft beschikbaar.
  *
- * UITBREIDEN: hier een regel toevoegen is genoeg — formulier, capaciteit, admin en CSV volgen mee.
+ * UITBREIDEN gaat niet meer via deze lijst maar via Inschrijvingen → Klassen & docenten → Lessen.
+ * Deze functie is alleen nog de standaard waarmee een verse installatie begint; zodra er in dat
+ * scherm iets is opgeslagen, leest arrahma_groepen() uit ARRAHMA_ROOSTER_OPTION.
  */
-function arrahma_groepen(): array {
+function arrahma_standaard_groepen(): array {
     return [
         // ── Broeders
         'br_volw_n1_zo' => [ 'categorie' => 'broeders_volwassenen', 'niveau' => 'n1', 'dag' => 'Zondag',   'tijd' => '09:30–11:00' ],
@@ -267,20 +274,78 @@ function arrahma_groepen(): array {
     ];
 }
 
+/**
+ * Het hele lesrooster zoals het nu geldt: de standaard, of wat er in het beheerscherm is opgeslagen.
+ *
+ * Bewust luie zaaiing: zolang de optie niet bestaat, gelden de standaarden en wordt er niets
+ * geschreven. De plugin wordt bijgewerkt door het bestand te vervangen, waarbij de activatiehook
+ * niet opnieuw loopt — een migratie zou dus nooit afgaan. Keerzijde: bestaat de optie wél, dan
+ * voegt een nieuwe pluginversie geen groepen meer toe; het rooster is dan van het bestuur.
+ */
+function arrahma_rooster_register(): array {
+    $opgeslagen = get_option( ARRAHMA_ROOSTER_OPTION, null );
+    if ( ! is_array( $opgeslagen ) ) {
+        return [ 'blokken' => arrahma_standaard_blokken(), 'groepen' => arrahma_standaard_groepen() ];
+    }
+    return [
+        'blokken' => is_array( $opgeslagen['blokken'] ?? null ) ? $opgeslagen['blokken'] : arrahma_standaard_blokken(),
+        'groepen' => is_array( $opgeslagen['groepen'] ?? null ) ? $opgeslagen['groepen'] : arrahma_standaard_groepen(),
+    ];
+}
+
+/**
+ * Lesgroepen voor jongeren & volwassenen, uit het register.
+ *
+ * $ook_gearchiveerd staat standaard aan, zodat labels, aanwezigheid en klassen van een
+ * gearchiveerde groep blijven werken; alleen het inschrijfformulier filtert ze eruit.
+ */
+function arrahma_groepen( bool $ook_gearchiveerd = true ): array {
+    $uit = [];
+    foreach ( arrahma_rooster_register()['groepen'] as $sleutel => $groep ) {
+        if ( ! is_array( $groep ) ) continue;
+        $groep['actief'] = ! isset( $groep['actief'] ) || (bool) $groep['actief'];
+        if ( ! $ook_gearchiveerd && ! $groep['actief'] ) continue;
+        $uit[ (string) $sleutel ] = $groep;
+    }
+    return $uit;
+}
+
 /** Leesbare omschrijving van één lesgroep, bijv. "Zondag 09:30–11:00 — Niveau 1 — Alif Baa | Basis". */
 function arrahma_groep_label( string $key ): string {
     $g = arrahma_groepen()[ $key ] ?? null;
     if ( ! $g ) return '';
-    return $g['dag'] . ' ' . $g['tijd'] . ' — ' . arrahma_niveau_label( $g['niveau'] );
+    $dag  = trim( (string) ( $g['dag'] ?? '' ) . ' ' . (string) ( $g['tijd'] ?? '' ) );
+    $goed = arrahma_niveau_label( (string) ( $g['niveau'] ?? '' ) );
+    return $dag !== '' ? $dag . ' — ' . $goed : $goed;
+}
+
+/** Niveaus die bij een doelgroep horen; de lijst zelf staat vast in arrahma_niveau_labels(). */
+function arrahma_niveaus_voor_categorie( string $categorie ): array {
+    $per_categorie = [
+        'kinderen'             => [ 'instroom', 'basis', 'gevorderd' ],
+        'broeders_jongeren'    => [ 'n1', 'n2', 'n3', 'n4', 'n5' ],
+        'broeders_volwassenen' => [ 'n1', 'n2', 'n3', 'n4', 'n5' ],
+        'zusters_jongeren'     => [ 'z_basis', 'z_gevorderd' ],
+        'zusters_volwassenen'  => [ 'z_basis', 'z_gevorderd' ],
+    ];
+    $labels = arrahma_niveau_labels();
+    $uit    = [];
+    foreach ( $per_categorie[ $categorie ] ?? [] as $niveau ) {
+        if ( isset( $labels[ $niveau ] ) ) $uit[ $niveau ] = $labels[ $niveau ];
+    }
+    return $uit;
 }
 
 /**
- * Vaste lesblokken voor kinderen, met dag en tijd apart.
+ * Lesblokken voor kinderen, met dag en tijd apart.
  *
  * Apart gehouden omdat de plaatsingsmail dag en tijd los van elkaar toont; het label eronder
  * wordt hieruit opgebouwd, zodat er één bron van waarheid blijft.
+ *
+ * Net als bij de lesgroepen is dit alleen nog de standaard; beheren gaat via
+ * Inschrijvingen → Klassen & docenten → Lessen.
  */
-function arrahma_kinderen_blokken(): array {
+function arrahma_standaard_blokken(): array {
     return [
         'za_zo_blok1' => [ 'dag' => 'Zaterdag & zondag',   'tijd' => '09:00–11:00', 'blok' => 'blok 1' ],
         'za_zo_blok2' => [ 'dag' => 'Zaterdag & zondag',   'tijd' => '11:15–13:15', 'blok' => 'blok 2' ],
@@ -290,16 +355,33 @@ function arrahma_kinderen_blokken(): array {
     ];
 }
 
+/** Lesblokken voor kinderen, uit het register. Zie arrahma_groepen() voor $ook_gearchiveerd. */
+function arrahma_kinderen_blokken( bool $ook_gearchiveerd = true ): array {
+    $uit = [];
+    foreach ( arrahma_rooster_register()['blokken'] as $sleutel => $blok ) {
+        if ( ! is_array( $blok ) ) continue;
+        $blok['actief'] = ! isset( $blok['actief'] ) || (bool) $blok['actief'];
+        if ( ! $ook_gearchiveerd && ! $blok['actief'] ) continue;
+        $uit[ (string) $sleutel ] = $blok;
+    }
+    return $uit;
+}
+
+/** Is dit een lesblok voor kinderen? Expliciet, zodat "onbekend" niet stilzwijgend kinderen wordt. */
+function arrahma_slot_is_kinderblok( string $slot ): bool {
+    return isset( arrahma_kinderen_blokken()[ $slot ] );
+}
+
 /** Dag en tijd van één lesblok of lesgroep, los van elkaar. Onbekende sleutel geeft lege waarden. */
 function arrahma_slot_dag_tijd( string $key ): array {
     $groep = arrahma_groepen()[ $key ] ?? null;
     if ( $groep ) {
-        return [ 'dag' => $groep['dag'], 'tijd' => $groep['tijd'] ];
+        return [ 'dag' => (string) ( $groep['dag'] ?? '' ), 'tijd' => (string) ( $groep['tijd'] ?? '' ) ];
     }
 
     $blok = arrahma_kinderen_blokken()[ $key ] ?? null;
     if ( $blok ) {
-        return [ 'dag' => $blok['dag'], 'tijd' => $blok['tijd'] ];
+        return [ 'dag' => (string) ( $blok['dag'] ?? '' ), 'tijd' => (string) ( $blok['tijd'] ?? '' ) ];
     }
 
     $les = arrahma_eigen_les( $key );
@@ -354,8 +436,8 @@ function arrahma_roster_labels(): array {
     $labels = [];
 
     foreach ( arrahma_kinderen_blokken() as $key => $blok ) {
-        $labels[ $key ] = $blok['dag'] . ' — ' . $blok['tijd']
-                        . ( isset( $blok['blok'] ) ? ' (' . $blok['blok'] . ')' : '' );
+        $labels[ $key ] = (string) ( $blok['dag'] ?? '' ) . ' — ' . (string) ( $blok['tijd'] ?? '' )
+                        . ( ( $blok['blok'] ?? '' ) !== '' ? ' (' . $blok['blok'] . ')' : '' );
     }
 
     foreach ( array_keys( arrahma_groepen() ) as $key ) {
@@ -448,7 +530,20 @@ function arrahma_default_slot_status( string $key ): string {
         if ( $zichtbaar === 'link' ) return 'op_uitnodiging';
         return 'verborgen';
     }
-    return arrahma_groepen()[ $key ]['standaard_status'] ?? 'open';
+
+    $groep = arrahma_groepen()[ $key ] ?? null;
+    if ( $groep ) {
+        // Een gearchiveerde groep neemt geen aanmeldingen meer aan, wat er ook is ingesteld.
+        if ( empty( $groep['actief'] ) ) return 'verborgen';
+        return (string) ( $groep['standaard_status'] ?? 'open' );
+    }
+
+    $blok = arrahma_kinderen_blokken()[ $key ] ?? null;
+    if ( $blok ) return empty( $blok['actief'] ) ? 'verborgen' : 'open';
+
+    // Onbekende sleutel: faal dicht. Sinds het rooster te beheren is, is een sleutel die nergens
+    // meer bestaat een gewoon geval (verwijderde groep, oude link) en geen onmogelijkheid.
+    return 'verborgen';
 }
 
 /** Maandbedrag van een eigen les; 0.0 betekent gratis (geen betaalstap, geen incasso). */
@@ -475,10 +570,21 @@ function arrahma_slot_statuses(): array {
     $statuses = [];
     foreach ( array_keys( arrahma_roster_labels() ) as $key ) {
         $standaard = arrahma_default_slot_status( $key );
-        $waarde    = $opgeslagen[ $key ] ?? $standaard;
+        // Archiveren overstemt wat er in Instellingen is opgeslagen: het bestuur zegt daarmee dat
+        // de groep uit gebruik is, en een oude opgeslagen 'open' mag dat niet terugdraaien.
+        if ( arrahma_slot_is_gearchiveerd( $key ) ) { $statuses[ $key ] = 'verborgen'; continue; }
+        $waarde = $opgeslagen[ $key ] ?? $standaard;
         $statuses[ $key ] = isset( arrahma_slot_status_labels()[ $waarde ] ) ? $waarde : $standaard;
     }
     return $statuses;
+}
+
+/** Is dit lesblok, deze lesgroep of deze eigen les gearchiveerd? Onbekende sleutels tellen niet mee. */
+function arrahma_slot_is_gearchiveerd( string $slot ): bool {
+    foreach ( [ arrahma_groepen(), arrahma_kinderen_blokken(), arrahma_eigen_lessen() ] as $register ) {
+        if ( isset( $register[ $slot ] ) ) return empty( $register[ $slot ]['actief'] );
+    }
+    return false;
 }
 
 function arrahma_slot_status_for( string $key ): string {
@@ -492,6 +598,10 @@ function arrahma_slot_status_for( string $key ): string {
  * alleen voor dat de groep niet publiek op het formulier staat. Wie de link heeft, mag inschrijven.
  */
 function arrahma_slot_accepts_signups( string $key ): bool {
+    // Bestaat de sleutel niet in het rooster, dan neemt hij niets aan. Sinds het rooster te beheren
+    // is (1.26.0) is dat een gewoon geval: een verwijderde groep, of een oude link in een mail.
+    // Expliciet hier, niet alleen via de standaardstatus, zodat de regel staat waar hij geldt.
+    if ( ! isset( arrahma_roster_labels()[ $key ] ) ) return false;
     return in_array( arrahma_slot_status_for( $key ), [ 'open', 'op_uitnodiging' ], true );
 }
 
@@ -2914,6 +3024,14 @@ function arrahma_render_edit_form( int $id ) {
             <td>
               <select id="rooster" name="rooster">
                 <option value="">— Geen —</option>
+                <?php
+                // Staat de huidige groep niet meer in het rooster (verwijderd of gearchiveerd en
+                // opgeruimd), dan hoort hij er alsnog bij te staan: anders wist opslaan de
+                // plaatsing van deze leerling zonder dat iemand daarom vroeg.
+                $huidig_rooster = (string) $values['rooster'];
+                if ( $huidig_rooster !== '' && ! isset( arrahma_roster_labels()[ $huidig_rooster ] ) ) : ?>
+                  <option value="<?= esc_attr( $huidig_rooster ) ?>" selected><?= esc_html( arrahma_roster_label( $huidig_rooster ) ) ?> — bestaat niet meer</option>
+                <?php endif; ?>
                 <?php foreach ( arrahma_roster_labels() as $val => $label ) :
                     $bezet_excl = arrahma_rooster_count( $val, $id );
                     $is_huidig  = ( $values['rooster'] === $val );
@@ -3937,14 +4055,26 @@ function arrahma_settings_page() {
             </thead>
             <tbody>
             <?php
-              $groepen  = arrahma_groepen();
-              $vorig_ct = null;
-              foreach ( arrahma_roster_labels() as $key => $label ) :
+              $groepen = arrahma_groepen();
+
+              // Eerst per kop bundelen, dan pas tonen. De koppen komen uit een run-length
+              // vergelijking hieronder, dus rijen van dezelfde kop moeten aansluitend staan —
+              // en sinds het rooster te beheren is, komt een nieuwe groep achteraan het register
+              // terecht in plaats van netjes bij haar doelgroep.
+              $per_kop = [];
+              foreach ( arrahma_roster_labels() as $key => $label ) {
                   // Eigen lessen staan hier niet: ze horen niet op het formulier en hun capaciteit
-                  // wordt bij de les zelf geregeld (Klassen & docenten → Eigen lessen).
+                  // wordt bij de les zelf geregeld (Klassen & docenten → Lessen).
                   if ( arrahma_is_eigen_les( $key ) ) continue;
-                  $is_groep = isset( $groepen[ $key ] );
-                  $kop      = $is_groep ? ( arrahma_category_labels()[ $groepen[ $key ]['categorie'] ] ?? '' ) : 'Kinderen — lesblokken';
+                  $kop = isset( $groepen[ $key ] )
+                      ? ( arrahma_category_labels()[ $groepen[ $key ]['categorie'] ?? '' ] ?? 'Overig' )
+                      : ( arrahma_slot_is_kinderblok( $key ) ? 'Kinderen — lesblokken' : 'Overig' );
+                  $per_kop[ $kop ][ $key ] = $label;
+              }
+
+              $vorig_ct = null;
+              foreach ( $per_kop as $kop => $rijen ) :
+                foreach ( $rijen as $key => $label ) :
                   $bezet    = arrahma_rooster_count( $key );
                   $cap      = $slot_caps[ $key ] ?? arrahma_default_cap_for( $key );
                   $vol      = $bezet >= $cap;
@@ -3978,7 +4108,8 @@ function arrahma_settings_page() {
                       <?php endif; ?>
                     </td>
                   </tr>
-            <?php endforeach; ?>
+                <?php endforeach; ?>
+              <?php endforeach; ?>
             </tbody>
           </table>
         </div>
@@ -4042,12 +4173,19 @@ function arrahma_dashboard_page() {
     $niveau_labels     = arrahma_niveau_labels();
     $rooster_labels    = arrahma_roster_labels();
 
-    // Bij welke doelgroep hoort elk lesblok/lesgroep? Alles wat geen lesgroep is, is een kinderen-lesblok.
+    // Bij welke doelgroep hoort elk lesblok/lesgroep? Een sleutel die in geen enkel register meer
+    // staat (verwijderde groep, oude inschrijving) telt niet stilzwijgend als kinderen mee.
     $rooster_categorie = [];
     foreach ( array_keys( $rooster_labels ) as $rk ) {
-        $rooster_categorie[ $rk ] = arrahma_is_eigen_les( $rk )
-            ? ARRAHMA_EIGEN_CATEGORIE
-            : ( arrahma_groepen()[ $rk ]['categorie'] ?? 'kinderen' );
+        if ( arrahma_is_eigen_les( $rk ) ) {
+            $rooster_categorie[ $rk ] = ARRAHMA_EIGEN_CATEGORIE;
+        } elseif ( isset( arrahma_groepen()[ $rk ]['categorie'] ) ) {
+            $rooster_categorie[ $rk ] = (string) arrahma_groepen()[ $rk ]['categorie'];
+        } elseif ( arrahma_slot_is_kinderblok( $rk ) ) {
+            $rooster_categorie[ $rk ] = 'kinderen';
+        } else {
+            $rooster_categorie[ $rk ] = '';
+        }
     }
     ?>
     <div class="wrap">
@@ -4393,9 +4531,7 @@ function arrahma_klasnaam_bezet( string $slot, string $naam, string $negeer = ''
 /** Leesbare naam van een lesblok/lesgroep inclusief doelgroep, bijv. "Broeders 17+ · Zondag 09:30–11:00 — Niveau 1…". */
 function arrahma_slot_naam( string $slot ): string {
     if ( arrahma_is_eigen_les( $slot ) ) return arrahma_roster_label( $slot );
-    $groep = arrahma_groepen()[ $slot ] ?? null;
-    $doelgroep = $groep ? arrahma_category_short_label( $groep['categorie'] ) : 'Kinderen';
-    return $doelgroep . ' · ' . arrahma_roster_label( $slot );
+    return arrahma_slot_doelgroep( $slot ) . ' · ' . arrahma_roster_label( $slot );
 }
 
 /**
@@ -5976,6 +6112,9 @@ function arrahma_form_js(): string {
 
   /** Effectieve status van een lesblok/lesgroep, met de toegangslink meegewogen. */
   function slotStatusVoor(key) {
+    // Een sleutel die het rooster niet kent is verborgen, niet open: het bestuur kan een groep
+    // verwijderen, en een oude link of een verouderd tabblad mag die dan niet alsnog aanbieden.
+    if (!isBekendSlot(key)) return 'verborgen';
     const status = slotStatus[key] || (GROEPEN[key] || {}).standaardStatus || 'open';
     if (status === 'op_uitnodiging') {
       return toegangsCodes.includes(key) ? 'open' : 'verborgen';
@@ -7383,12 +7522,21 @@ function arrahma_icoon( string $naam, int $maat = 18 ): string {
     return '<svg class="arr-i" width="' . $maat . '" height="' . $maat . '" aria-hidden="true" focusable="false"><use href="#arr-i-' . esc_attr( $naam ) . '"/></svg>';
 }
 
-/** Doelgroep van een blok/groep, bijv. "Kinderen" of "Broeders 17+". */
+/**
+ * Doelgroep van een blok/groep, bijv. "Kinderen" of "Broeders 17+".
+ *
+ * Een sleutel die in geen enkel register staat geeft "Onbekende groep": vóór 1.26.0 werd zo'n
+ * sleutel stilzwijgend "Kinderen", waardoor leerlingen van een verwijderde lesgroep overal onder
+ * de kinderen opdoken.
+ */
 function arrahma_slot_doelgroep( string $slot ): string {
     $les = arrahma_eigen_les( $slot );
     if ( $les ) return (string) $les['naam'];
+
     $groep = arrahma_groepen()[ $slot ] ?? null;
-    return $groep ? arrahma_category_short_label( $groep['categorie'] ) : 'Kinderen';
+    if ( $groep ) return arrahma_category_short_label( (string) ( $groep['categorie'] ?? '' ) );
+    if ( arrahma_slot_is_kinderblok( $slot ) ) return 'Kinderen';
+    return 'Onbekende groep';
 }
 
 /** Begin- en eindtijd uit "15:30–17:30". */
@@ -7404,12 +7552,15 @@ function arrahma_eenheid_weergave( array $eenheid ): array {
     if ( $eenheid['klas'] !== '' ) {
         $titel = arrahma_klassen_van_slot( $slot )[ $eenheid['klas'] ] ?? '';
     } elseif ( isset( arrahma_groepen()[ $slot ] ) ) {
-        $titel = arrahma_niveau_label( arrahma_groepen()[ $slot ]['niveau'] );
+        $titel = arrahma_niveau_label( (string) ( arrahma_groepen()[ $slot ]['niveau'] ?? '' ) );
     } elseif ( arrahma_is_eigen_les( $slot ) ) {
         $titel = (string) arrahma_eigen_les( $slot )['naam'];
+    } elseif ( arrahma_slot_is_kinderblok( $slot ) ) {
+        $blok  = arrahma_kinderen_blokken()[ $slot ];
+        $titel = ( $blok['blok'] ?? '' ) !== '' ? ucfirst( (string) $blok['blok'] ) : $dt['dag'];
     } else {
-        $blok  = arrahma_kinderen_blokken()[ $slot ] ?? [];
-        $titel = isset( $blok['blok'] ) ? ucfirst( $blok['blok'] ) : $dt['dag'];
+        // Sleutel bestaat nergens meer: liever de ruwe sleutel dan een naamloze kaart.
+        $titel = $slot;
     }
     if ( $eenheid['klas'] === '' && arrahma_klassen_van_slot( $slot ) ) {
         $titel .= ' · alle klassen';
@@ -7668,9 +7819,17 @@ function arrahma_docenten_login( string $basis ): void {
 function arrahma_slot_hoofdgroep( string $slot ): string {
     // Een eigen les vormt zijn eigen sectie; de sleutel is meteen de naam van die sectie.
     if ( arrahma_is_eigen_les( $slot ) ) return $slot;
+
     $groep = arrahma_groepen()[ $slot ] ?? null;
-    if ( ! $groep ) return 'kinderen';
-    return strpos( $groep['categorie'], 'broeders' ) === 0 ? 'broeders' : 'zusters';
+    if ( $groep ) {
+        $categorie = (string) ( $groep['categorie'] ?? '' );
+        if ( strpos( $categorie, 'broeders' ) === 0 ) return 'broeders';
+        if ( strpos( $categorie, 'zusters' ) === 0 )  return 'zusters';
+        return 'overig';
+    }
+
+    if ( arrahma_slot_is_kinderblok( $slot ) ) return 'kinderen';
+    return 'overig';
 }
 
 /** "Zaterdag & zondag" → "za & zo". */
@@ -7687,7 +7846,9 @@ function arrahma_eenheid_regel( array $eenheid ): string {
     $titel = explode( ' — ', $w['titel'] )[0];                  // "Niveau 1 — Alif Baa | Basis" → "Niveau 1"
     $wanneer = arrahma_dag_kort( $dt['dag'] ) . ' ' . arrahma_slot_tijden( $slot )['start'];
     $groep = arrahma_groepen()[ $slot ] ?? null;
-    $leeftijd = $groep ? trim( str_replace( [ 'Broeders', 'Zusters' ], '', arrahma_category_short_label( $groep['categorie'] ) ) ) : '';
+    $leeftijd = $groep
+        ? trim( str_replace( [ 'Broeders', 'Zusters' ], '', arrahma_category_short_label( (string) ( $groep['categorie'] ?? '' ) ) ) )
+        : '';
     return implode( ' · ', array_filter( [ $leeftijd, $titel, $wanneer ] ) );
 }
 
