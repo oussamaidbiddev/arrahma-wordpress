@@ -8,6 +8,34 @@ Resolved via grilling on 2026-07-31. No wayfinder map — fully specified, small
 
 **Not yet tested against a live WordPress instance** — no PHP interpreter available in this environment, so all PHP (including the new server-side capacity checks) was only verified by structural/static checks (brace balance, function cross-references) and by mocking the fetch layer in-browser to simulate the 409 response — not executed against a real WordPress + MySQL stack.
 
+## Het formulier komt sinds 1.24.0 uit de plugin
+
+Tot 1.24.0 stond het formulier als losse HTML in `index.html` en werd het met de hand in een
+Elementor-HTML-widget geplakt. Nu is het de shortcode **`[arrahma_inschrijven]`**, net als het
+docentenportaal:
+
+| | |
+|---|---|
+| `arrahma_inschrijven_shortcode()` | zet stijl, opmaak, configuratie en script achter elkaar; zet `DONOTCACHEPAGE` |
+| `arrahma_form_css()` · `arrahma_form_html()` · `arrahma_form_js()` | de drie blokken uit `index.html`, letterlijk overgenomen in nowdocs |
+| `arrahma_form_config()` | `window.ARRAHMA_FORM` met endpoints, lesgroepen, lesblokken, capaciteiten, prijzen, reglementen en de toegangsparameter |
+
+- **Eén bron van waarheid.** `GROEPEN`, `KINDEREN_ROOSTERS`, `ROOSTER_CAP`, `GROEP_CAP`,
+  `TOEGANG_PARAM`, de prijzen en de reglement-URL's stonden in de JS én in PHP. Ze komen nu alleen
+  uit PHP; de prijzen en reglementen zijn constanten (`ARRAHMA_PRIJS_*`, `ARRAHMA_REGLEMENT_*`).
+- **Endpoints zijn relatief** (`rest_url()`) in plaats van drie hard ingetypte
+  `https://www.vereniging-arrahma.nl/...`-adressen. Daardoor werkt het formulier ook op een testsite.
+- **Eigen lessen staan er niet in**: `arrahma_form_config()` geeft alleen `arrahma_groepen()` door,
+  en de publieke endpoints laten eigen lessen weg.
+- **Zetten op de site**: maak van de inschrijfpagina een pagina met alleen `[arrahma_inschrijven]`.
+  Zolang de oude HTML-widget er staat, blijft die gelden — de overstap is dus omkeerbaar.
+- `index.html` blijft voorlopig in de repo als referentie van de overzetting en gaat eruit zodra de
+  live pagina op de shortcode staat.
+
+Gecontroleerd door de gerenderde pagina regel voor regel naast `index.html` te leggen: de CSS is
+gelijk, de opmaak verschilt alleen waar WordPress `&` als `&#038;` schrijft (zelfde weergave), en in
+de JS alleen de bovenstaande constanten.
+
 ## Scope
 
 Two independent guardrails on the enrollment form (`index.html` + `arrahma-inschrijvingen.php`):
