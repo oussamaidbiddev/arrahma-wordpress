@@ -36,6 +36,45 @@ Gecontroleerd door de gerenderde pagina regel voor regel naast `index.html` te l
 gelijk, de opmaak verschilt alleen waar WordPress `&` als `&#038;` schrijft (zelfde weergave), en in
 de JS alleen de bovenstaande constanten.
 
+## Stappen per les (1.25.0)
+
+De stappenreeks volgt nu de keuze in stap 1 in plaats van een vaste 1–5:
+
+| keuze | stappen |
+|---|---|
+| Kinderen | Voor wie · Niveau · Lesdagen · Gegevens · Akkoord |
+| Broeders / Zusters | Voor wie · Niveau & lesmoment · Gegevens · Akkoord |
+| Eigen les | Voor wie · Gegevens · Akkoord |
+
+`stappenReeks()` levert die lijst, `volgendeStap()` / `vorigeStap()` lopen hem af en
+`tekenVoortgang()` tekent de bolletjes eruit (genummerd 1…n, met de staplabels). De knoppen
+verwijzen niet meer naar vaste stapnummers.
+
+**Eigen lessen op het formulier.** Per les stelt het bestuur in: zichtbaar voor iedereen, alleen via
+een toegangslink (`?toegang=<sleutel>`, zelfde mechaniek als lesgroep Niveau 5) of helemaal niet.
+Dat vertaalt naar de bestaande slotstatussen `open` / `op_uitnodiging` / `verborgen`, dus de
+bestaande grendels (`arrahma_slot_accepts_signups()`) gelden onveranderd. Zichtbare lessen komen als
+extra kaarten onder de vijf doelgroepen (`renderEigenLessen()`), met waarde `eigen:<sleutel>`.
+
+**Velden volgen de les.** Het veldprofiel uit 1.23.0 bepaalt welke velden in stap 4 staan én welke
+verplicht zijn; `lesVraagt()` is de enige bron daarvoor. De server doet hetzelfde:
+`arrahma_handle_submission()` negeert velden die de les niet vraagt, laat een e-mailadres weg als de
+les er niet om vraagt, en bewaart geen niveau.
+
+**Gratis of betaald.** Een les met een leeg bedrag kent geen prijsblok, geen betaalwijze, geen
+bankgegevens en geen incasso-akkoord; privacy en reglement blijven staan. De server slaat
+bankgegevens van een gratis les niet op, ook niet als ze toch meegestuurd worden. Een betaalde eigen
+les kent alleen een maandbedrag — het jaartarief hoort bij het Arabisch onderwijs. Per les kan een
+eigen reglement-URL worden ingesteld; anders geldt het algemene.
+
+**E-mails.** `{incasso}` is leeg bij een gratis les (`arrahma_incasso_voor_rijen()`), en de
+ingebouwde bevestigingsteksten zetten die zin tussen `[als incasso]…[/als incasso]` zodat de alinea
+wegvalt. `{gegevens}` toont dan ook geen bankregels en het kopje heet alleen "Contact, adres".
+
+**Meegenomen bug**: `dutchDateToISO()` liep stuk op een leeg geboortedatumveld (destructuring van
+een mislukte match), waardoor het verzenden stilviel bij een les die niet om een geboortedatum
+vraagt. Geeft nu een lege tekst terug.
+
 ## Scope
 
 Two independent guardrails on the enrollment form (`index.html` + `arrahma-inschrijvingen.php`):

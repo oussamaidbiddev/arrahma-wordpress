@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.24.0
+ * Version:     1.25.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.24.0' );
+define( 'ARRAHMA_VERSION',     '1.25.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -440,9 +440,31 @@ function arrahma_slot_status_labels(): array {
 
 /** Standaardstatus zolang er in Instellingen niets is opgeslagen; per lesgroep in te stellen. */
 function arrahma_default_slot_status( string $key ): string {
-    // Eigen lessen staan niet op het formulier; pas als iemand dat bewust instelt, gaan ze open.
-    if ( arrahma_is_eigen_les( $key ) ) return 'verborgen';
+    // Een eigen les staat standaard niet op het formulier; het bestuur zet dat per les.
+    $les = arrahma_eigen_les( $key );
+    if ( $les ) {
+        $zichtbaar = (string) ( $les['zichtbaar'] ?? 'nee' );
+        if ( $zichtbaar === 'ja' )   return 'open';
+        if ( $zichtbaar === 'link' ) return 'op_uitnodiging';
+        return 'verborgen';
+    }
     return arrahma_groepen()[ $key ]['standaard_status'] ?? 'open';
+}
+
+/** Maandbedrag van een eigen les; 0.0 betekent gratis (geen betaalstap, geen incasso). */
+function arrahma_eigen_prijs( string $slot ): float {
+    $les = arrahma_eigen_les( $slot );
+    return $les ? max( 0, (float) ( $les['prijs'] ?? 0 ) ) : 0.0;
+}
+
+/** Eigen lessen die aanmeldingen aannemen, voor het inschrijfformulier. */
+function arrahma_eigen_lessen_op_formulier(): array {
+    $uit = [];
+    foreach ( arrahma_eigen_lessen( false ) as $slot => $les ) {
+        if ( ! arrahma_slot_accepts_signups( $slot ) ) continue;
+        $uit[ $slot ] = $les;
+    }
+    return $uit;
 }
 
 /** Status van alle lesblokken en lesgroepen; ontbrekende sleutels krijgen hun standaardstatus. */
@@ -482,6 +504,24 @@ function arrahma_betaalwijze_labels(): array {
 
 function arrahma_betaalwijze_label( string $value ): string {
     return arrahma_betaalwijze_labels()[ $value ] ?? 'Maandelijks';
+}
+
+/**
+ * De incassozin voor deze e-mail, of een lege tekst als er niets te incasseren valt: bij een
+ * gratis eigen les hoort geen woord over lesgeld. De sjablonen zetten de zin tussen
+ * [als incasso]…[/als incasso], zodat de alinea dan netjes wegvalt.
+ */
+function arrahma_incasso_voor_rijen( array $rows ): string {
+    $betaalt = false;
+    foreach ( $rows as $rij ) {
+        $r    = arrahma_row_to_array( $rij );
+        $slot = (string) ( $r['rooster'] ?? '' );
+        if ( ! arrahma_is_eigen_les( $slot ) || arrahma_eigen_prijs( $slot ) > 0 ) { $betaalt = true; break; }
+    }
+    if ( ! $betaalt ) return '';
+
+    $eerste = arrahma_row_to_array( $rows[0] ?? [] );
+    return html_entity_decode( arrahma_incasso_zin( (string) ( $eerste['betaalwijze'] ?? 'maandelijks' ) ), ENT_QUOTES, 'UTF-8' );
 }
 
 /** Cadence-aware incasso sentence fragment for confirmation e-mails. */
@@ -588,23 +628,42 @@ function arrahma_handle_submission( WP_REST_Request $request ) {
         return new WP_Error( 'invalid_type', 'Ongeldig inschrijvingstype.', [ 'status' => 400 ] );
     }
 
+    // ── Eigen les: de les bepaalt welke gegevens gevraagd worden en of er betaald wordt.
+    $rooster_in = sanitize_text_field( $data['rooster'] ?? '' );
+    $eigen      = arrahma_eigen_les( $rooster_in );
+    if ( $voor === ARRAHMA_EIGEN_CATEGORIE && ! $eigen ) {
+        return new WP_Error( 'invalid_type', 'Ongeldig inschrijvingstype.', [ 'status' => 400 ] );
+    }
+    if ( $eigen && $voor !== ARRAHMA_EIGEN_CATEGORIE ) {
+        $voor = ARRAHMA_EIGEN_CATEGORIE;
+    }
+    $eigen_kolommen = $eigen ? arrahma_eigen_kolommen( $eigen ) : [];
+    $vraagt         = function ( string $veld ) use ( $eigen, $eigen_kolommen ) {
+        return ! $eigen || in_array( $veld, $eigen_kolommen, true );
+    };
+
     $voornaam   = sanitize_text_field( $data['voornaam']   ?? '' );
     $achternaam = sanitize_text_field( $data['achternaam'] ?? '' );
     $email      = sanitize_email( $data['email'] ?? '' );
 
-    if ( ! $voornaam || ! $achternaam || ! is_email( $email ) ) {
+    // Een eigen les die geen e-mailadres vraagt, mag er ook zonder verstuurd worden.
+    $email_ok = $vraagt( 'email' ) ? is_email( $email ) : ( $email === '' || is_email( $email ) );
+    if ( ! $voornaam || ! $achternaam || ! $email_ok ) {
         return new WP_Error( 'missing_fields', 'Verplichte velden ontbreken.', [ 'status' => 400 ] );
     }
 
-    $geboortedatum = sanitize_text_field( $data['geboortedatum'] ?? '' );
+    $geboortedatum = $vraagt( 'geboortedatum' ) ? sanitize_text_field( $data['geboortedatum'] ?? '' ) : '';
     if ( $geboortedatum && ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $geboortedatum ) ) {
         $geboortedatum = '';
     }
 
-    $cp_anders    = ! empty( $data['cp_anders'] );
+    $cp_anders    = ! empty( $data['cp_anders'] ) && $vraagt( 'cp_anders' );
     $cp_voornaam  = $cp_anders ? sanitize_text_field( $data['cp_voornaam']  ?? '' ) : null;
     $cp_achternaam = $cp_anders ? sanitize_text_field( $data['cp_achternaam'] ?? '' ) : null;
     $cp_telefoon  = $cp_anders ? sanitize_text_field( $data['cp_telefoon']  ?? '' ) : null;
+
+    // Een gratis les heeft geen betaalgegevens; wat er toch meekomt, slaan we niet op.
+    $betaalt = ! $eigen || arrahma_eigen_prijs( $rooster_in ) > 0;
 
     $betaalwijze = sanitize_text_field( $data['betaalwijze'] ?? '' );
     if ( ! in_array( $betaalwijze, [ 'maandelijks', 'jaarlijks' ], true ) ) {
@@ -617,15 +676,15 @@ function arrahma_handle_submission( WP_REST_Request $request ) {
         'voornaam'            => $voornaam,
         'achternaam'          => $achternaam,
         'geboortedatum'       => $geboortedatum ?: null,
-        'telefoon'            => sanitize_text_field( $data['telefoon']   ?? '' ),
+        'telefoon'            => $vraagt( 'telefoon' )      ? sanitize_text_field( $data['telefoon']   ?? '' ) : '',
         'email'               => $email,
-        'adres'               => sanitize_text_field( $data['adres']      ?? '' ),
-        'postcode'            => sanitize_text_field( $data['postcode']   ?? '' ),
-        'woonplaats'          => sanitize_text_field( $data['woonplaats'] ?? '' ),
-        'niveau'              => sanitize_text_field( $data['niveau']     ?? '' ),
-        'rooster'             => sanitize_text_field( $data['rooster']    ?? '' ),
-        'rekeningnummer'      => sanitize_text_field( $data['rekeningnummer']      ?? '' ),
-        'naam_rekeninghouder' => sanitize_text_field( $data['naam_rekeninghouder'] ?? '' ),
+        'adres'               => $vraagt( 'adres' )         ? sanitize_text_field( $data['adres']      ?? '' ) : '',
+        'postcode'            => $vraagt( 'postcode' )      ? sanitize_text_field( $data['postcode']   ?? '' ) : '',
+        'woonplaats'          => $vraagt( 'woonplaats' )    ? sanitize_text_field( $data['woonplaats'] ?? '' ) : '',
+        'niveau'              => $eigen ? '' : sanitize_text_field( $data['niveau'] ?? '' ),
+        'rooster'             => $rooster_in,
+        'rekeningnummer'      => $betaalt ? sanitize_text_field( $data['rekeningnummer']      ?? '' ) : '',
+        'naam_rekeninghouder' => $betaalt ? sanitize_text_field( $data['naam_rekeninghouder'] ?? '' ) : '',
         'betaalwijze'         => $betaalwijze,
         'cp_anders'           => $cp_anders ? 1 : 0,
         'cp_voornaam'         => $cp_voornaam,
@@ -1077,12 +1136,17 @@ function arrahma_confirmation_details_html( array $rows, string $soort = 'zelf' 
         $srows .= arrahma_email_row( 'Contactpersoon', trim( ( $first['cp_voornaam'] ?? '' ) . ' ' . ( $first['cp_achternaam'] ?? '' ) ) ?: '—', false );
     }
     $srows .= arrahma_email_row( 'Adres',               $adres ?: '—',                                          true );
-    $srows .= arrahma_email_row( 'Rekeningnummer',      ( $first['rekeningnummer'] ?? '' ) ?: '—',              false );
-    $srows .= arrahma_email_row( 'Naam rekeninghouder', ( $first['naam_rekeninghouder'] ?? '' ) ?: '—',         true );
-    $srows .= arrahma_email_row( 'Betaalwijze',         arrahma_betaalwijze_label( $first['betaalwijze'] ?? '' ), false );
+
+    // Bij een gratis eigen les valt er niets te incasseren; dan ook geen bankregels tonen.
+    $betaalt = arrahma_incasso_voor_rijen( $rows ) !== '';
+    if ( $betaalt ) {
+        $srows .= arrahma_email_row( 'Rekeningnummer',      ( $first['rekeningnummer'] ?? '' ) ?: '—',              false );
+        $srows .= arrahma_email_row( 'Naam rekeninghouder', ( $first['naam_rekeninghouder'] ?? '' ) ?: '—',         true );
+        $srows .= arrahma_email_row( 'Betaalwijze',         arrahma_betaalwijze_label( $first['betaalwijze'] ?? '' ), false );
+    }
 
     $html .= '
-    <p style="margin:22px 0 8px;font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#2d3a4a;">Contact, adres &amp; betaling</p>
+    <p style="margin:22px 0 8px;font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#2d3a4a;">Contact, adres' . ( $betaalt ? ' &amp; betaling' : '' ) . '</p>
     <table width="100%" cellpadding="0" cellspacing="0" style="border-radius:6px;overflow:hidden;border:1px solid #e8eaed;">
       ' . $srows . '
     </table>';
@@ -1224,7 +1288,7 @@ TXT;
 <h2>As-salāmu ʿalaykum[als aanhef] {aanhef}[/als aanhef],</h2>
 Bedankt voor de aanmelding. Hieronder vind je de bevestiging van de inschrijving van <strong>{namen}</strong>.
 
-Afhankelijk van de beschikbaarheid wordt er contact met je opgenomen. Nadat [bij één]je kind definitief is ingedeeld[/bij één][bij meerdere]de kinderen definitief zijn ingedeeld[/bij meerdere] in een klas zal {incasso}.
+Afhankelijk van de beschikbaarheid wordt er contact met je opgenomen.[als incasso] Nadat [bij één]je kind definitief is ingedeeld[/bij één][bij meerdere]de kinderen definitief zijn ingedeeld[/bij meerdere] in een klas zal {incasso}.[/als incasso]
 
 {gegevens}
 
@@ -1238,7 +1302,7 @@ TXT;
 <h2>As-salāmu ʿalaykum[als aanhef] {aanhef}[/als aanhef],</h2>
 Bedankt voor je aanmelding. Hieronder vind je de bevestiging van [bij één]je inschrijving[/bij één][bij meerdere]de inschrijvingen op dit e-mailadres: <strong>{namen}</strong>[/bij meerdere].
 
-Afhankelijk van de beschikbaarheid wordt er contact met je opgenomen. Nadat [bij één]je definitief bent ingedeeld[/bij één][bij meerdere]iedereen definitief is ingedeeld[/bij meerdere] in een klas zal {incasso}.
+Afhankelijk van de beschikbaarheid wordt er contact met je opgenomen.[als incasso] Nadat [bij één]je definitief bent ingedeeld[/bij één][bij meerdere]iedereen definitief is ingedeeld[/bij meerdere] in een klas zal {incasso}.[/als incasso]
 
 {gegevens}
 
@@ -1509,7 +1573,7 @@ function arrahma_email_context( string $email, array $rows, array $extra = [] ):
             'gekozen_doelgroep' => ( $dg !== '' && isset( $cats[ $dg ] ) ) ? arrahma_category_short_label( $dg ) : '',
             'leeftijdsgroep'    => ( count( $groepen ) === 1 && $groepen[0] !== '' ) ? $groepen[0] : '',
             'startdatum'        => arrahma_startdatum_voor_rijen( $rows ),
-            'incasso'           => html_entity_decode( arrahma_incasso_zin( (string) ( $rows[0]['betaalwijze'] ?? 'maandelijks' ) ), ENT_QUOTES, 'UTF-8' ),
+            'incasso'           => arrahma_incasso_voor_rijen( $rows ),
             'ouderavond_link'   => arrahma_ouderavond_prefill_url( $email, $namen ),
         ],
     ];
@@ -4820,6 +4884,21 @@ function arrahma_form_config(): string {
         }
     }
 
+    // Eigen lessen die aanmeldingen aannemen; een les "alleen via een link" komt wel mee, maar de
+    // JS laat hem pas zien met ?toegang=<sleutel> — dezelfde regel als bij lesgroep Niveau 5.
+    $eigen = [];
+    foreach ( arrahma_eigen_lessen_op_formulier() as $slot => $les ) {
+        $eigen[ $slot ] = [
+            'naam'      => $les['naam'],
+            'dag'       => (string) ( $les['dag'] ?? '' ),
+            'tijd'      => (string) ( $les['tijd'] ?? '' ),
+            'velden'    => arrahma_eigen_kolommen( $les ),
+            'prijs'     => arrahma_eigen_prijs( $slot ),
+            'reglement' => (string) ( $les['reglement'] ?? '' ),
+            'status'    => arrahma_slot_status_for( $slot ),
+        ];
+    }
+
     $config = [
         'endpoints' => [
             'inschrijving'  => rest_url( 'arrahma/v1/inschrijving' ),
@@ -4831,6 +4910,7 @@ function arrahma_form_config(): string {
         'toegangParam'     => ARRAHMA_TOEGANG_PARAM,
         'kinderenRoosters' => array_keys( arrahma_kinderen_blokken() ),
         'groepen'          => $groepen,
+        'eigenLessen'      => $eigen,
         'prijzen'          => [
             'eersteKind'              => ARRAHMA_PRIJS_EERSTE_KIND,
             'volgendKind'             => ARRAHMA_PRIJS_VOLGEND_KIND,
@@ -5270,7 +5350,8 @@ function arrahma_form_html(): string {
       </label>
 
       </div>
-    </div>
+      <!-- Eigen lessen komen hier bij, uit de instellingen van de plugin. -->
+      </div>
     <p class="msf-step-error" id="error-stap1">Maak een keuze om verder te gaan.</p>
 
     <div class="msf-nav">
@@ -5354,7 +5435,7 @@ function arrahma_form_html(): string {
     </div>
 
     <!-- Address -->
-    <div class="msf-section-label">Adresgegevens</div>
+    <div class="msf-section-label" id="adresLabel">Adresgegevens</div>
 
     <div class="msf-row col-1">
       <div class="msf-field">
@@ -5379,7 +5460,7 @@ function arrahma_form_html(): string {
 
     <div class="msf-nav">
       <button class="msf-btn msf-btn-secondary" onclick="gegevensBack()">← Terug</button>
-      <button class="msf-btn msf-btn-primary" onclick="goToStep(5)">Volgende →</button>
+      <button class="msf-btn msf-btn-primary" onclick="goToStep(volgendeStap(4))">Volgende →</button>
     </div>
   </div>
 
@@ -5491,8 +5572,8 @@ function arrahma_form_html(): string {
     <p class="msf-step-error" id="error-stap4">Kies een voorkeur voor de lesdagen om verder te gaan.</p>
 
     <div class="msf-nav">
-      <button class="msf-btn msf-btn-secondary" onclick="goToStep(2)">← Terug</button>
-      <button class="msf-btn msf-btn-primary" onclick="goToStep(4)">Volgende →</button>
+      <button class="msf-btn msf-btn-secondary" onclick="goToStep(vorigeStap(3))">← Terug</button>
+      <button class="msf-btn msf-btn-primary" onclick="goToStep(volgendeStap(3))">Volgende →</button>
     </div>
   </div>
 
@@ -5502,7 +5583,7 @@ function arrahma_form_html(): string {
     <p class="msf-step-sub">Vul je bankgegevens in en geef akkoord op de voorwaarden.</p>
 
     <!-- Bedragen zijn categorie-afhankelijk (kinderen vs. jongeren & volwassenen) -->
-    <div class="msf-info-box">
+    <div class="msf-info-box" id="prijsBlok">
       <p id="prijs-regel-maandelijks" style="margin:0">
         De kosten voor de lessen zijn <strong>€ <span id="les-prijs-maand"></span> per maand</strong>, via automatische incasso (niet tijdens de zomervakantie).
       </p>
@@ -5519,16 +5600,17 @@ function arrahma_form_html(): string {
       </label>
     </div>
 
+    <div id="betaalBlok">
     <div class="msf-section-label">Betaalwijze</div>
     <div class="msf-radio-group">
-      <label class="msf-radio-card">
+      <label class="msf-radio-card" id="betaalwijzeJaarKaart0">
         <input type="radio" name="betaalwijze" value="maandelijks" onchange="updateSinglePrice()">
         <div class="msf-radio-card-text">
           <strong>Maandelijks</strong>
           <span>Automatische incasso per maand</span>
         </div>
       </label>
-      <label class="msf-radio-card">
+      <label class="msf-radio-card" id="betaalwijzeJaarKaart">
         <input type="radio" name="betaalwijze" value="jaarlijks" onchange="updateSinglePrice()">
         <div class="msf-radio-card-text">
           <strong>Jaarlijks</strong>
@@ -5552,10 +5634,11 @@ function arrahma_form_html(): string {
         <span class="msf-field-error" id="err-naam_rekeninghouder">Vul de naam van de rekeninghouder in.</span>
       </div>
     </div>
+    </div>
 
     <div class="msf-section-label">Toestemming</div>
 
-    <div class="msf-check-row">
+    <div class="msf-check-row" id="akkoordBetalingRij">
       <input type="checkbox" id="akkoord_betaling" name="akkoord_betaling">
       <label for="akkoord_betaling">
         Ik geef toestemming aan Vereniging Arrahma om het aangegeven bedrag via <strong>automatische incasso</strong> af te schrijven, conform de gekozen betaalwijze.
@@ -5579,7 +5662,7 @@ function arrahma_form_html(): string {
     <p class="msf-step-error" id="error-stap5">Vul alle verplichte velden in en geef akkoord op alle punten.</p>
 
     <div class="msf-nav">
-      <button class="msf-btn msf-btn-secondary" onclick="goToStep(4)">← Terug</button>
+      <button class="msf-btn msf-btn-secondary" onclick="goToStep(vorigeStap(5))">← Terug</button>
       <button class="msf-btn msf-btn-primary" id="submitBtn" onclick="submitForm()">Verstuur inschrijving</button>
     </div>
   </div>
@@ -5796,6 +5879,39 @@ function arrahma_form_js(): string {
 
   let currentStep      = 1;
   let selectedCategory = null;
+  let selectedLes      = null;   // sleutel van een gekozen eigen les, anders null
+
+  const EIGEN_LESSEN = CFG.eigenLessen || {};
+
+  function eigenLes()      { return selectedLes ? EIGEN_LESSEN[selectedLes] : null; }
+  function lesVraagt(veld) { const l = eigenLes(); return !l || l.velden.indexOf(veld) !== -1; }
+  function lesIsGratis()   { const l = eigenLes(); return !!l && !(l.prijs > 0); }
+
+  // Stappen: 1 Voor wie · 2 Niveau/lesmoment · 3 Lesdagen · 4 Gegevens · 5 Akkoord.
+  // Welke stappen je krijgt, hangt af van je keuze: bij jongeren & volwassenen zit het lesmoment
+  // al in de groepskeuze, en bij een eigen les zit álles al in de les zelf.
+  const STAP_LABELS = { 1: 'Voor wie', 2: 'Niveau', 3: 'Lesdagen', 4: 'Gegevens', 5: 'Akkoord' };
+
+  function stappenReeks() {
+    if (eigenLes()) return [1, 4, 5];
+    if (selectedCategory === 'kinderen') return [1, 2, 3, 4, 5];
+    return [1, 2, 4, 5];
+  }
+  function volgendeStap(nu) { const r = stappenReeks(), i = r.indexOf(nu); return i >= 0 && i < r.length - 1 ? r[i + 1] : null; }
+  function vorigeStap(nu)   { const r = stappenReeks(), i = r.indexOf(nu); return i > 0 ? r[i - 1] : null; }
+
+  /** Tekent de voortgangsbolletjes voor de stappen die deze keuze oplevert. */
+  function tekenVoortgang() {
+    const balk = document.getElementById('msfProgress');
+    if (!balk) return;
+    const reeks = stappenReeks();
+    balk.innerHTML = reeks.map((stap, i) => {
+      const klasse = stap === currentStep ? ' active' : (reeks.indexOf(currentStep) > i ? ' completed' : '');
+      return '<div class="msf-step-indicator' + klasse + '" data-step="' + stap + '">'
+           + '<div class="msf-bubble">' + (i + 1) + '</div>'
+           + '<div class="msf-step-label">' + STAP_LABELS[stap] + '</div></div>';
+    }).join('');
+  }
   let cpAnders         = false; // contactpersoon is anders dan ingeschrevene
   let lastBank         = null;  // onthouden bankgegevens voor een volgende inschrijving
 
@@ -5828,11 +5944,15 @@ function arrahma_form_js(): string {
 
   /** Bestaat deze sleutel überhaupt? Voorkomt dat een verzonnen code als 'open' geldt. */
   function isBekendSlot(key) {
-    return KINDEREN_ROOSTERS.includes(key) || Object.prototype.hasOwnProperty.call(GROEPEN, key);
+    return KINDEREN_ROOSTERS.includes(key)
+        || Object.prototype.hasOwnProperty.call(GROEPEN, key)
+        || Object.prototype.hasOwnProperty.call(CFG.eigenLessen || {}, key);
   }
 
   function categorieVanSlot(key) {
-    return KINDEREN_ROOSTERS.includes(key) ? 'kinderen' : (GROEPEN[key] || {}).categorie;
+    if (KINDEREN_ROOSTERS.includes(key)) return 'kinderen';
+    if (Object.prototype.hasOwnProperty.call(CFG.eigenLessen || {}, key)) return 'eigen:' + key;
+    return (GROEPEN[key] || {}).categorie;
   }
 
   /** Lesmomenten die de toegangslink daadwerkelijk ontgrendelt. */
@@ -5997,6 +6117,8 @@ function arrahma_form_js(): string {
   const REGLEMENT_URL_JONGEREN_VOLWASSENEN = CFG.reglement.jongerenVolwassenen;
 
   function reglementUrlVoor(categorie) {
+    const les = eigenLes();
+    if (les) return les.reglement || REGLEMENT_URL_JONGEREN_VOLWASSENEN;
     return categorie === 'kinderen' ? REGLEMENT_URL_KINDEREN : REGLEMENT_URL_JONGEREN_VOLWASSENEN;
   }
 
@@ -6014,6 +6136,9 @@ function arrahma_form_js(): string {
 
   // ── Prijs voor stap 5 (single mode): afhankelijk van 'volgend kind' toggle ──
   function getLessonPrice() {
+    // Een eigen les heeft zijn eigen maandbedrag (0 = gratis).
+    const les = eigenLes();
+    if (les) return les.prijs || 0;
     // Gezinskorting geldt alleen bij kinderen; jongeren & volwassenen hebben één vast tarief.
     if (selectedCategory !== 'kinderen') return PRIJS_JONGEREN_VOLWASSENEN;
     const volgendKind = document.getElementById('volgend_kind')?.checked;
@@ -6132,8 +6257,12 @@ function arrahma_form_js(): string {
 
   /** Is er nog minstens één doelgroep waarop ingeschreven kan worden? */
   function eenDoelgroepOpen() {
-    return [...document.querySelectorAll('input[name="inschrijving_voor"]')]
+    const doelgroepen = [...document.querySelectorAll('input[name="inschrijving_voor"]')]
       .some(radio => categorieStatus(radio.value) === 'open');
+    // Staat alleen een eigen les open, dan is het formulier niet dicht.
+    const lessen = Object.keys(EIGEN_LESSEN)
+      .some(sleutel => slotIsSelectable(sleutel) && slotIsToegestaan(sleutel));
+    return doelgroepen || lessen;
   }
 
   // ── Stap 1: radio cards ──
@@ -6147,7 +6276,8 @@ function arrahma_form_js(): string {
     if (!radio || radio.disabled) return false;
 
     radio.checked    = true;
-    selectedCategory = waarde;
+    selectedLes      = waarde.indexOf('eigen:') === 0 ? waarde.slice(6) : null;
+    selectedCategory = selectedLes ? 'eigen_les' : waarde;
 
     document.querySelectorAll('.msf-radio-card').forEach(c => {
       if (c.querySelector('input[name="inschrijving_voor"]')) c.classList.remove('selected');
@@ -6155,12 +6285,14 @@ function arrahma_form_js(): string {
     radio.closest('.msf-radio-card').classList.add('selected');
     document.getElementById('error-stap1').style.display = 'none';
 
-    // Capaciteit is voor alle doelgroepen relevant (lesblokken én lesgroepen).
+    // Capaciteit is voor alle doelgroepen relevant (lesblokken, lesgroepen én eigen lessen).
     fetchRoosterCounts().then(() => {
-      if (selectedCategory !== 'kinderen') renderGroepen();
+      if (!selectedLes && selectedCategory !== 'kinderen') renderGroepen();
     });
 
-    applyCategoryToStep3();
+    if (!selectedLes) applyCategoryToStep3();
+    pasLesToe();
+    tekenVoortgang();
     return true;
   }
 
@@ -6179,12 +6311,80 @@ function arrahma_form_js(): string {
    * de link voor geldt. Wijzen de codes naar meerdere doelgroepen, dan blijft de keuze aan de
    * bezoeker — dan is er geen enkele juiste voorselectie.
    */
+  /**
+   * Zet de eigen lessen onder de vaste doelgroepen in stap 1. Een les "alleen via een link"
+   * verschijnt pas als zijn sleutel in ?toegang= staat — zelfde regel als bij lesgroep Niveau 5.
+   */
+  function renderEigenLessen() {
+    const groep = document.querySelector('#categoryGroup .msf-radio-group');
+    if (!groep) return;
+
+    Object.keys(EIGEN_LESSEN).forEach(sleutel => {
+      const les = EIGEN_LESSEN[sleutel];
+      if (!slotIsSelectable(sleutel) || !slotIsToegestaan(sleutel)) return;
+      if (document.querySelector('input[name="inschrijving_voor"][value="eigen:' + sleutel + '"]')) return;
+
+      const wanneer = [les.dag, les.tijd].filter(Boolean).join(' ');
+      const kosten  = les.prijs > 0 ? '' : ' · gratis';
+      const kaart   = document.createElement('label');
+      kaart.className = 'msf-radio-card';
+      kaart.innerHTML = '<input type="radio" name="inschrijving_voor" value="eigen:' + sleutel + '">'
+        + '<div class="msf-radio-card-text"><strong></strong><span></span></div>';
+      kaart.querySelector('strong').textContent = les.naam;
+      kaart.querySelector('span').textContent   = (wanneer || 'Eigen les') + kosten;
+      kaart.querySelector('input').addEventListener('change', function () { kiesCategorie(this.value); });
+      groep.appendChild(kaart);
+    });
+  }
+
   function pasToegangslinkToe() {
     const doelgroep = doelgroepUitToegangscodes();
     if (doelgroep) kiesCategorie(doelgroep);
   }
 
-  /** Stap 3 toont niveaus (kinderen) óf lesgroepen (jongeren & volwassenen). */
+  /**
+   * Zet stap 4 en 5 klaar voor de gekozen les: alleen de velden die de les bijhoudt, en bij een
+   * gratis les geen prijs, geen betaalwijze, geen bankgegevens en geen incasso-akkoord.
+   */
+  function pasLesToe() {
+    const les  = eigenLes();
+    const toon = (el, aan) => { if (el) el.style.display = aan ? '' : 'none'; };
+    const veld = (id) => { const el = document.getElementById(id); return el ? el.closest('.msf-field') : null; };
+
+    // Stap 4 — gegevens
+    toon(veld('geboortedatum'), lesVraagt('geboortedatum'));
+    toon(veld('telefoon'),      lesVraagt('telefoon'));
+    toon(veld('email'),         lesVraagt('email'));
+    toon(veld('adres'),         lesVraagt('adres'));
+    toon(veld('postcode'),      lesVraagt('postcode'));
+    toon(veld('woonplaats'),    lesVraagt('woonplaats'));
+    toon(document.getElementById('cpToggleRow'), lesVraagt('cp_anders'));
+    if (les && !lesVraagt('cp_anders') && cpAnders) toggleContactpersoon();   // stond aan, maar hoort hier niet
+
+    toon(document.getElementById('adresLabel'), lesVraagt('adres'));
+
+    // Stap 5 — betalen
+    const gratis = lesIsGratis();
+    toon(document.getElementById('prijsBlok'),         !gratis);
+    toon(document.getElementById('betaalBlok'),        !gratis);
+    toon(document.getElementById('akkoordBetalingRij'), !gratis);
+    // Een eigen les kent alleen een maandbedrag; het jaartarief hoort bij het Arabisch onderwijs.
+    toon(document.getElementById('betaalwijzeJaarKaart'), !les);
+    if (les && !gratis) {
+      const maand = document.querySelector('input[name="betaalwijze"][value="maandelijks"]');
+      if (maand && !maand.checked) { maand.checked = true; maand.closest('.msf-radio-card').classList.add('selected'); }
+    }
+
+    const titel = document.querySelector('#step5 .msf-step-sub');
+    if (titel) titel.textContent = gratis
+      ? 'Controleer je keuze en geef akkoord op de voorwaarden.'
+      : 'Vul je bankgegevens in en geef akkoord op de voorwaarden.';
+
+    const link = document.getElementById('reglementLinkSingle');
+    if (link) link.href = reglementUrlVoor(selectedCategory);
+  }
+
+  /** Stap 2 toont niveaus (kinderen) óf lesgroepen (jongeren & volwassenen). */
   function applyCategoryToStep3() {
     const isKind = selectedCategory === 'kinderen';
     document.getElementById('niveauKinderen').style.display = isKind ? 'block' : 'none';
@@ -6293,8 +6493,11 @@ function arrahma_form_js(): string {
 
   /** Converts a validated dd-mm-jjjj string to yyyy-mm-dd for the backend. */
   function dutchDateToISO(str) {
-    const [, dd, mm, yyyy] = /^(\d{2})-(\d{2})-(\d{4})$/.exec(str.trim());
-    return `${yyyy}-${mm}-${dd}`;
+    // Een les die niet om een geboortedatum vraagt, stuurt een leeg veld mee: dan niets teruggeven
+    // in plaats van struikelen over een mislukte match.
+    const m = /^(\d{2})-(\d{2})-(\d{4})$/.exec((str || '').trim());
+    if (!m) return '';
+    return `${m[3]}-${m[2]}-${m[1]}`;
   }
 
   /**
@@ -6385,14 +6588,8 @@ function arrahma_form_js(): string {
 
     document.getElementById('step' + currentStep).classList.remove('active');
 
-    document.querySelectorAll('#msfProgress .msf-step-indicator').forEach(ind => {
-      const s = parseInt(ind.dataset.step);
-      ind.classList.remove('active', 'completed');
-      if (s === target) ind.classList.add('active');
-      if (s < target)  ind.classList.add('completed');
-    });
-
     currentStep = target;
+    tekenVoortgang();
     document.getElementById('step' + currentStep).classList.add('active');
     if (target === 5) updateSinglePrice();
     document.querySelector('.msf-wrapper').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -6419,18 +6616,11 @@ function arrahma_form_js(): string {
   // ── Router from step 1 ──
   function step1Next() {
     if (formMode === 'bulk') { goBulk(2); return; }
-    goToStep(2);
+    goToStep(volgendeStap(1));
   }
 
-  // Stappen: 1 Voor wie → 2 Niveau/lesmoment → 3 Lesdagen (alleen kinderen) → 4 Gegevens → 5 Akkoord.
-  // Bij jongeren & volwassenen zit het lesmoment al in de groepskeuze van stap 2, dus stap 3 vervalt.
-  function niveauNext() {
-    goToStep(selectedCategory === 'kinderen' ? 3 : 4);
-  }
-
-  function gegevensBack() {
-    goToStep(selectedCategory === 'kinderen' ? 3 : 2);
-  }
+  function niveauNext()   { goToStep(volgendeStap(2)); }
+  function gegevensBack() { goToStep(vorigeStap(4)); }
 
   // ── Child card template ──
   function childCardHTML(n) {
@@ -6744,13 +6934,16 @@ function arrahma_form_js(): string {
     // Stap 4 = gegevens ingeschrevene (staat nu ná de niveau-/lesdagenkeuze)
     if (step === 4) {
       // Always required
-      const required = ['voornaam', 'achternaam', 'geboortedatum', 'email', 'adres', 'postcode', 'woonplaats'];
+      // Bij een eigen les vraagt het formulier alleen wat die les bijhoudt; naam blijft altijd nodig.
+      const required = ['voornaam', 'achternaam'].concat(
+        ['geboortedatum', 'email', 'adres', 'postcode', 'woonplaats'].filter(lesVraagt)
+      );
 
       // Telefoon of ingeschrevene is required when cp_anders is OFF
-      if (!cpAnders) required.push('telefoon');
+      if (!cpAnders && lesVraagt('telefoon')) required.push('telefoon');
 
       // Contact person fields required when cp_anders is ON
-      if (cpAnders) {
+      if (cpAnders && lesVraagt('cp_anders')) {
         required.push('cp_voornaam', 'cp_achternaam', 'cp_telefoon');
       }
 
@@ -6861,28 +7054,34 @@ function arrahma_form_js(): string {
 
     let valid = true;
 
-    [['rekeningnummer', rek], ['naam_rekeninghouder', naamRek]].forEach(([id, el]) => {
-      const empty = !el.value.trim();
-      el.classList.toggle('error', empty);
-      const errEl = document.getElementById('err-' + id);
-      if (empty) errEl.textContent = id === 'rekeningnummer' ? 'Vul een IBAN in.' : 'Vul de naam van de rekeninghouder in.';
-      errEl.classList.toggle('visible', empty);
-      if (empty) valid = false;
-    });
+    // Een gratis eigen les heeft geen bankgegevens, geen betaalwijze en geen incasso-akkoord.
+    const gratis = lesIsGratis();
 
-    // ── IBAN format check ──
-    if (rek.value.trim() && !validateIBAN(rek.value)) {
-      rek.classList.add('error');
-      document.getElementById('err-rekeningnummer').textContent = 'Ongeldig IBAN. Gebruik bijv. NL91 ABNA 0417 1643 00.';
-      document.getElementById('err-rekeningnummer').classList.add('visible');
-      valid = false;
+    if (!gratis) {
+      [['rekeningnummer', rek], ['naam_rekeninghouder', naamRek]].forEach(([id, el]) => {
+        const empty = !el.value.trim();
+        el.classList.toggle('error', empty);
+        const errEl = document.getElementById('err-' + id);
+        if (empty) errEl.textContent = id === 'rekeningnummer' ? 'Vul een IBAN in.' : 'Vul de naam van de rekeninghouder in.';
+        errEl.classList.toggle('visible', empty);
+        if (empty) valid = false;
+      });
+
+      // ── IBAN format check ──
+      if (rek.value.trim() && !validateIBAN(rek.value)) {
+        rek.classList.add('error');
+        document.getElementById('err-rekeningnummer').textContent = 'Ongeldig IBAN. Gebruik bijv. NL91 ABNA 0417 1643 00.';
+        document.getElementById('err-rekeningnummer').classList.add('visible');
+        valid = false;
+      }
     }
 
-    const betaalwijze = document.querySelector('input[name="betaalwijze"]:checked')?.value;
-    document.getElementById('error-betaalwijze-single').style.display = betaalwijze ? 'none' : 'block';
-    if (!betaalwijze) valid = false;
+    const betaalwijze = gratis ? '' : document.querySelector('input[name="betaalwijze"]:checked')?.value;
+    document.getElementById('error-betaalwijze-single').style.display = ( gratis || betaalwijze ) ? 'none' : 'block';
+    if (!gratis && !betaalwijze) valid = false;
 
-    if (!betaling.checked || !gegevens.checked || !voorwaarden.checked) valid = false;
+    if (!gratis && !betaling.checked) valid = false;
+    if (!gegevens.checked || !voorwaarden.checked) valid = false;
 
     if (!valid) {
       document.getElementById('error-stap5').style.display = 'block';
@@ -6905,14 +7104,17 @@ function arrahma_form_js(): string {
       postcode             : document.getElementById('postcode').value,
       woonplaats           : document.getElementById('woonplaats').value,
       // Kinderen: losse niveau- en lesdagenkeuze. Overige doelgroepen: één lesgroep levert beide.
-      niveau               : selectedCategory === 'kinderen'
+      // Een eigen les heeft geen niveau en is zelf het lesmoment.
+      niveau               : selectedLes ? '' :
+                             selectedCategory === 'kinderen'
                                ? document.querySelector('input[name="niveau"]:checked')?.value
                                : (GROEPEN[getSelectedGroepKey()] || {}).niveau,
-      rooster              : selectedCategory === 'kinderen'
+      rooster              : selectedLes ? selectedLes :
+                             selectedCategory === 'kinderen'
                                ? document.querySelector('input[name="rooster"]:checked')?.value
                                : getSelectedGroepKey(),
-      rekeningnummer       : rek.value,
-      naam_rekeninghouder  : naamRek.value,
+      rekeningnummer       : gratis ? '' : rek.value,
+      naam_rekeninghouder  : gratis ? '' : naamRek.value,
       betaalwijze          : betaalwijze,
       volgend_kind         : document.getElementById('volgend_kind').checked,
       // Contact person
@@ -7076,13 +7278,14 @@ function arrahma_form_js(): string {
           showClosedMessage(data && data.message);
         } else {
           showSignupForm();
+          renderEigenLessen();
           pasToegangslinkToe();
         }
       })
       // Bij een fout tonen we het formulier: falen naar het huidige gedrag,
       // zodat een tijdelijke storing geen inschrijvingen blokkeert. De standaardstatus uit
       // GROEPEN geldt dan, dus een toegangslink werkt ook zonder /form-mode.
-      .catch(() => { showSignupForm(); pasToegangslinkToe(); });
+      .catch(() => { showSignupForm(); renderEigenLessen(); pasToegangslinkToe(); });
   })();
 </script>
 ARRAHMA_FORM_JS;
@@ -10106,13 +10309,21 @@ function arrahma_klassen_actie( string $actie ): array {
                 }
             }
 
+            $zichtbaar = sanitize_key( wp_unslash( $_POST['zichtbaar'] ?? 'nee' ) );
+            if ( ! in_array( $zichtbaar, [ 'nee', 'link', 'ja' ], true ) ) $zichtbaar = 'nee';
+            $prijs = (float) str_replace( [ ' ', ',' ], [ '', '.' ], $post( 'prijs' ) );
+            $reglement = esc_url_raw( trim( (string) wp_unslash( $_POST['reglement'] ?? '' ) ) );
+
             $record = [
-                'naam'   => $n,
-                'dag'    => $dag,
-                'tijd'   => $post( 'tijd' ),
-                'velden' => $gekozen,
-                'cap'    => $cap,
-                'actief' => $nieuw ? true : ! empty( $lessen[ $slot ]['actief'] ),
+                'naam'      => $n,
+                'dag'       => $dag,
+                'tijd'      => $post( 'tijd' ),
+                'velden'    => $gekozen,
+                'cap'       => $cap,
+                'zichtbaar' => $zichtbaar,
+                'prijs'     => max( 0, $prijs ),
+                'reglement' => $reglement,
+                'actief'    => $nieuw ? true : ! empty( $lessen[ $slot ]['actief'] ),
             ];
 
             $opgeslagen = get_option( ARRAHMA_EIGEN_OPTION, [] );
@@ -10404,6 +10615,20 @@ function arrahma_eigen_naam_bezet( string $naam, string $negeer = '' ): bool {
     return false;
 }
 
+/** Keuzelijst voor de zichtbaarheid van een eigen les op het inschrijfformulier. */
+function arrahma_eigen_zichtbaar_opties( string $huidig ): string {
+    $opties = [
+        'nee'  => 'Niet — deelnemers worden met de hand ingevoerd',
+        'link' => 'Alleen via een toegangslink',
+        'ja'   => 'Ja, zichtbaar voor iedereen',
+    ];
+    $html = '';
+    foreach ( $opties as $waarde => $label ) {
+        $html .= '<option value="' . esc_attr( $waarde ) . '"' . selected( $huidig, $waarde, false ) . '>' . esc_html( $label ) . '</option>';
+    }
+    return $html;
+}
+
 /** Hoeveel inschrijvingen (elke status) horen bij deze les? */
 function arrahma_eigen_aantal_leerlingen( string $slot ): int {
     global $wpdb;
@@ -10533,6 +10758,15 @@ function arrahma_klassen_tab_eigen(): void {
             . '<input type="text" name="tijd" value="' . esc_attr( $les['tijd'] ?? '' ) . '" maxlength="20" class="regular-text" placeholder="09:00–11:00"></td></tr>'
             . '<tr><th scope="row"><label>Max. deelnemers</label></th><td>'
             . '<input type="number" name="cap" value="' . (int) arrahma_cap_for( $slot ) . '" min="' . (int) ARRAHMA_CAP_MIN . '" max="' . (int) ARRAHMA_CAP_MAX . '" step="1"></td></tr>'
+            . '<tr><th scope="row"><label>Op het inschrijfformulier</label></th><td><select name="zichtbaar">'
+            . arrahma_eigen_zichtbaar_opties( (string) ( $les['zichtbaar'] ?? 'nee' ) )
+            . '</select><p class="description">Met <em>alleen via een link</em> verschijnt de les pas als <code>?'
+            . esc_html( ARRAHMA_TOEGANG_PARAM ) . '=' . esc_html( $slot ) . '</code> achter het adres van de inschrijfpagina staat.</p></td></tr>'
+            . '<tr><th scope="row"><label>Kosten per maand</label></th><td>&euro; '
+            . '<input type="text" name="prijs" value="' . esc_attr( arrahma_eigen_prijs( $slot ) > 0 ? rtrim( rtrim( number_format( arrahma_eigen_prijs( $slot ), 2, ',', '' ), '0' ), ',' ) : '' ) . '" size="8" placeholder="leeg = gratis">'
+            . '<p class="description">Laat leeg voor een gratis les: dan vervallen de betaalstap, het rekeningnummer en het incasso-akkoord.</p></td></tr>'
+            . '<tr><th scope="row"><label>Reglement (link)</label></th><td>'
+            . '<input type="url" name="reglement" value="' . esc_attr( (string) ( $les['reglement'] ?? '' ) ) . '" class="regular-text" placeholder="leeg = het algemene reglement"></td></tr>'
             . '<tr><th scope="row">Gegevens die je bijhoudt</th><td>';
 
         echo '<p class="description" style="margin:0 0 .5rem">Voor- en achternaam worden altijd gevraagd.</p>';
@@ -10580,6 +10814,10 @@ function arrahma_klassen_tab_eigen(): void {
         . '<input id="eigen-tijd" type="text" name="tijd" maxlength="20" class="regular-text" placeholder="09:00–11:00"></td></tr>'
         . '<tr><th scope="row"><label for="eigen-cap">Max. deelnemers</label></th><td>'
         . '<input id="eigen-cap" type="number" name="cap" value="' . (int) ARRAHMA_GROEP_CAP . '" min="' . (int) ARRAHMA_CAP_MIN . '" max="' . (int) ARRAHMA_CAP_MAX . '" step="1"></td></tr>'
+        . '<tr><th scope="row"><label for="eigen-zicht">Op het inschrijfformulier</label></th><td>'
+        . '<select id="eigen-zicht" name="zichtbaar">' . arrahma_eigen_zichtbaar_opties( 'nee' ) . '</select></td></tr>'
+        . '<tr><th scope="row"><label for="eigen-prijs">Kosten per maand</label></th><td>&euro; '
+        . '<input id="eigen-prijs" type="text" name="prijs" size="8" placeholder="leeg = gratis"></td></tr>'
         . '<tr><th scope="row">Gegevens die je bijhoudt</th><td>';
     foreach ( arrahma_eigen_veld_groepen() as $groep => $info ) {
         echo '<label style="display:inline-block;margin-right:1.25rem"><input type="checkbox" name="velden[]" value="' . esc_attr( $groep ) . '"'
