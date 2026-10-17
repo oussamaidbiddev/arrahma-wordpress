@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.26.0
+ * Version:     1.27.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.26.0' );
+define( 'ARRAHMA_VERSION',     '1.27.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -43,6 +43,9 @@ define( 'ARRAHMA_SLOT_CAP_OPTION',       'arrahma_slot_caps' );
 // Ontbreekt de optie, dan gelden de standaarden uit arrahma_standaard_blokken() en
 // arrahma_standaard_groepen(); de optie wissen is dus de reset naar die standaard.
 define( 'ARRAHMA_ROOSTER_OPTION',        'arrahma_rooster' );
+
+// Bovengrens per soort, zodat een vastgelopen formulier het rooster niet kan laten vollopen.
+const ARRAHMA_ROOSTER_MAX = 40;
 
 // Startdatum van het lesjaar, zoals genoemd in de plaatsingsmail voor kinderen.
 // Dit is de terugval; per doelgroep in te stellen onder Inschrijvingen → Instellingen.
@@ -10458,7 +10461,7 @@ function arrahma_klassen_actie( string $actie ): array {
 
             if ( ! $nieuw ) {
                 // Verzet je de dag, dan vallen bestaande aanwezigheidsregels er misschien buiten.
-                $kwijt = arrahma_eigen_aanwezigheid_buiten_dagen( $slot, $weekdagen );
+                $kwijt = arrahma_aanwezigheid_buiten_dagen( $slot, $weekdagen );
                 if ( $kwijt > 0 && ! $bevestigd ) {
                     return [ false, $kwijt . ' aanwezigheidsregel(s) vallen buiten deze lesdag(en) en verdwijnen uit de lijsten (ze blijven wel bewaard). Zet het vinkje aan om door te gaan.' ];
                 }
@@ -10519,11 +10522,11 @@ function arrahma_klassen_actie( string $actie ): array {
             $lessen = get_option( ARRAHMA_EIGEN_OPTION, [] );
             if ( ! is_array( $lessen ) || ! isset( $lessen[ $slot ] ) ) return [ false, 'Les niet gevonden.' ];
 
-            $deelnemers = arrahma_eigen_aantal_leerlingen( $slot );
+            $deelnemers = arrahma_slot_aantal_leerlingen( $slot );
             if ( $deelnemers > 0 ) {
                 return [ false, 'Er zitten nog ' . $deelnemers . ' deelnemer(s) in deze les. Verplaats of verwijder ze eerst, of archiveer de les.' ];
             }
-            $aanwezigheid = arrahma_eigen_aantal_aanwezigheid( $slot );
+            $aanwezigheid = arrahma_slot_aantal_aanwezigheid( $slot );
             if ( $aanwezigheid > 0 ) {
                 return [ false, 'Er staan nog ' . $aanwezigheid . ' aanwezigheidsregel(s) op deze les. Archiveer hem, of laat het bestuur de aanwezigheid eerst opruimen.' ];
             }
@@ -10531,8 +10534,154 @@ function arrahma_klassen_actie( string $actie ): array {
             $naam_was = (string) ( $lessen[ $slot ]['naam'] ?? '' );
             unset( $lessen[ $slot ] );
             update_option( ARRAHMA_EIGEN_OPTION, $lessen, false );
-            arrahma_eigen_opruimen( $slot );
+            arrahma_slot_opruimen( $slot );
             return [ true, 'Les "' . $naam_was . '" verwijderd.' ];
+        }
+
+        // ── Lesblokken voor kinderen
+        case 'blok_toevoegen':
+        case 'blok_opslaan': {
+            $nieuw    = ( $actie === 'blok_toevoegen' );
+            $register = arrahma_rooster_register();
+            $slot     = $nieuw ? '' : sanitize_key( wp_unslash( $_POST['slot'] ?? '' ) );
+            if ( ! $nieuw && ! isset( $register['blokken'][ $slot ] ) ) return [ false, 'Lesblok niet gevonden.' ];
+            if ( $nieuw && count( $register['blokken'] ) >= ARRAHMA_ROOSTER_MAX ) {
+                return [ false, 'Er zijn al ' . (int) ARRAHMA_ROOSTER_MAX . ' lesblokken.' ];
+            }
+
+            $dag  = $post( 'dag' );
+            $tijd = $post( 'tijd' );
+            $blok = $post( 'blok' );
+            $bezwaar = arrahma_rooster_dag_controle( $dag, $slot, $nieuw, ! empty( $_POST['bevestig'] ) );
+            if ( $bezwaar !== null ) return [ false, $bezwaar ];
+            if ( $tijd === '' ) return [ false, 'Vul een lestijd in, bijvoorbeeld "09:00–11:00".' ];
+
+            $record = [ 'dag' => $dag, 'tijd' => $tijd, 'blok' => $blok,
+                        'actief' => $nieuw ? true : ! empty( $register['blokken'][ $slot ]['actief'] ) ];
+
+            // Twee blokken met hetzelfde label zijn in de keuzelijsten niet te onderscheiden.
+            $label = $dag . ' — ' . $tijd . ( $blok !== '' ? ' (' . $blok . ')' : '' );
+            if ( arrahma_rooster_label_bezet( $label, $slot ) ) {
+                return [ false, 'Er bestaat al een lesblok of lesgroep met de omschrijving "' . $label . '". Geef dit blok een eigen blokaanduiding, dag of tijd.' ];
+            }
+
+            if ( $nieuw ) {
+                $slot = 'blok_' . substr( md5( uniqid( '', true ) ), 0, 10 );
+            } else {
+                $record = array_merge( $register['blokken'][ $slot ], $record );
+            }
+            $register['blokken'][ $slot ] = $record;
+            arrahma_rooster_bewaren( $register );
+
+            return [ true, $nieuw
+                ? 'Lesblok "' . $label . '" aangemaakt. Stel de capaciteit en de status in bij Instellingen, en koppel er docenten aan bij Docenten.'
+                : 'Lesblok "' . $label . '" opgeslagen.' ];
+        }
+
+        case 'blok_archiveren':
+        case 'blok_heractiveren':
+        case 'groep_archiveren':
+        case 'groep_heractiveren': {
+            $soort    = strpos( $actie, 'blok_' ) === 0 ? 'blokken' : 'groepen';
+            $woord    = $soort === 'blokken' ? 'Lesblok' : 'Lesgroep';
+            $aan      = ( substr( $actie, -12 ) === 'heractiveren' );
+            $register = arrahma_rooster_register();
+            $slot     = sanitize_key( wp_unslash( $_POST['slot'] ?? '' ) );
+            if ( ! isset( $register[ $soort ][ $slot ] ) ) return [ false, $woord . ' niet gevonden.' ];
+
+            $register[ $soort ][ $slot ]['actief'] = $aan;
+            arrahma_rooster_bewaren( $register );
+            return [ true, $aan
+                ? $woord . ' weer in gebruik.'
+                : $woord . ' gearchiveerd: leerlingen en aanwezigheid blijven bewaard, maar hij verdwijnt uit het formulier en uit de keuzelijsten.' ];
+        }
+
+        case 'blok_verwijderen':
+        case 'groep_verwijderen': {
+            $soort    = $actie === 'blok_verwijderen' ? 'blokken' : 'groepen';
+            $woord    = $soort === 'blokken' ? 'Lesblok' : 'Lesgroep';
+            $register = arrahma_rooster_register();
+            $slot     = sanitize_key( wp_unslash( $_POST['slot'] ?? '' ) );
+            if ( ! isset( $register[ $soort ][ $slot ] ) ) return [ false, $woord . ' niet gevonden.' ];
+
+            $bezwaar = arrahma_rooster_verwijder_bezwaar( $slot );
+            if ( $bezwaar !== null ) return [ false, $bezwaar ];
+
+            $label_was = arrahma_roster_label( $slot );
+            unset( $register[ $soort ][ $slot ] );
+            arrahma_rooster_bewaren( $register );
+            arrahma_slot_opruimen( $slot );
+            return [ true, $woord . ' "' . $label_was . '" verwijderd.' ];
+        }
+
+        // ── Lesgroepen voor jongeren & volwassenen
+        case 'groep_toevoegen':
+        case 'groep_opslaan': {
+            $nieuw    = ( $actie === 'groep_toevoegen' );
+            $register = arrahma_rooster_register();
+            $slot     = $nieuw ? '' : sanitize_key( wp_unslash( $_POST['slot'] ?? '' ) );
+            if ( ! $nieuw && ! isset( $register['groepen'][ $slot ] ) ) return [ false, 'Lesgroep niet gevonden.' ];
+            if ( $nieuw && count( $register['groepen'] ) >= ARRAHMA_ROOSTER_MAX ) {
+                return [ false, 'Er zijn al ' . (int) ARRAHMA_ROOSTER_MAX . ' lesgroepen.' ];
+            }
+
+            $categorie = sanitize_key( wp_unslash( $_POST['categorie'] ?? '' ) );
+            $niveau    = sanitize_key( wp_unslash( $_POST['niveau'] ?? '' ) );
+            $dag       = $post( 'dag' );
+            $tijd      = $post( 'tijd' );
+
+            // De doelgroep bepaalt welke niveaus kunnen; kinderen horen bij een lesblok, niet hier.
+            $doelgroepen = array_diff( arrahma_active_categories(), [ 'kinderen' ] );
+            if ( ! in_array( $categorie, $doelgroepen, true ) ) {
+                return [ false, 'Kies een doelgroep (broeders of zusters, jongeren of volwassenen).' ];
+            }
+            if ( ! isset( arrahma_niveaus_voor_categorie( $categorie )[ $niveau ] ) ) {
+                return [ false, 'Dit niveau hoort niet bij deze doelgroep. Kies een niveau uit de lijst.' ];
+            }
+
+            // Een bestaande groep van doelgroep wisselen laat de inschrijving_voor van haar
+            // leerlingen uit de pas lopen met de groep waar ze in zitten.
+            if ( ! $nieuw ) {
+                $was = (string) ( $register['groepen'][ $slot ]['categorie'] ?? '' );
+                if ( $was !== $categorie && arrahma_slot_aantal_leerlingen( $slot ) > 0 ) {
+                    return [ false, 'Deze groep heeft al leerlingen, dus de doelgroep kan niet meer wijzigen. Maak een nieuwe groep aan en verplaats ze daarheen.' ];
+                }
+            }
+
+            $bezwaar = arrahma_rooster_dag_controle( $dag, $slot, $nieuw, ! empty( $_POST['bevestig'] ) );
+            if ( $bezwaar !== null ) return [ false, $bezwaar ];
+            if ( $tijd === '' ) return [ false, 'Vul een lestijd in, bijvoorbeeld "19:00–20:30".' ];
+
+            $label = $dag . ' ' . $tijd . ' — ' . arrahma_niveau_label( $niveau );
+            if ( arrahma_rooster_label_bezet( $label, $slot ) ) {
+                return [ false, 'Er bestaat al een lesgroep met de omschrijving "' . $label . '". Kies een andere dag, tijd of niveau.' ];
+            }
+
+            $record = [ 'categorie' => $categorie, 'niveau' => $niveau, 'dag' => $dag, 'tijd' => $tijd,
+                        'actief' => $nieuw ? true : ! empty( $register['groepen'][ $slot ]['actief'] ) ];
+
+            if ( $nieuw ) {
+                $slot = 'groep_' . substr( md5( uniqid( '', true ) ), 0, 10 );
+            } else {
+                // array_merge houdt onder andere standaard_status van de oorspronkelijke groep heel.
+                $record = array_merge( $register['groepen'][ $slot ], $record );
+            }
+            $register['groepen'][ $slot ] = $record;
+            arrahma_rooster_bewaren( $register );
+
+            return [ true, $nieuw
+                ? 'Lesgroep "' . $label . '" aangemaakt. Stel de capaciteit en de status in bij Instellingen, en koppel er docenten aan bij Docenten.'
+                : 'Lesgroep "' . $label . '" opgeslagen.' ];
+        }
+
+        case 'rooster_herstellen': {
+            if ( $post( 'bevestig_tekst' ) !== 'HERSTEL' ) {
+                return [ false, 'Typ HERSTEL in het vakje om het rooster terug te zetten naar de standaard.' ];
+            }
+            // Alleen de optie weg; arrahma_rooster_register() valt dan terug op de standaarden.
+            // Leerlingen, aanwezigheid en klassen blijven onaangeroerd.
+            delete_option( ARRAHMA_ROOSTER_OPTION );
+            return [ true, 'Het lesrooster staat weer op de standaard uit de plugin. Zelf toegevoegde blokken en groepen zijn daarmee verdwenen uit de keuzelijsten; hun leerlingen en aanwezigheid staan nog in de database.' ];
         }
 
         case 'vakantie_toevoegen':
@@ -10622,8 +10771,9 @@ function arrahma_klassen_post(): void {
 function arrahma_klassen_page(): void {
     if ( ! current_user_can( 'manage_options' ) ) return;
 
-    $tabs = [ 'klassen' => 'Klassen', 'docenten' => 'Docenten', 'eigen' => 'Eigen lessen', 'rooster' => 'Lesrooster & vakanties' ];
+    $tabs = [ 'klassen' => 'Klassen', 'docenten' => 'Docenten', 'lessen' => 'Lessen', 'rooster' => 'Lesrooster & vakanties' ];
     $tab  = sanitize_key( $_GET['tab'] ?? 'klassen' );
+    if ( $tab === 'eigen' ) $tab = 'lessen';   // het tabblad heette tot 1.27.0 "Eigen lessen"
     if ( ! isset( $tabs[ $tab ] ) ) $tab = 'klassen';
 
     $sleutel_melding = 'arrahma_klassen_melding_' . get_current_user_id();
@@ -10654,7 +10804,7 @@ function arrahma_klassen_page(): void {
         <?php
         if ( $tab === 'klassen' ) arrahma_klassen_tab_klassen();
         if ( $tab === 'docenten' ) arrahma_klassen_tab_docenten();
-        if ( $tab === 'eigen' ) arrahma_klassen_tab_eigen();
+        if ( $tab === 'lessen' ) arrahma_klassen_tab_lessen();
         if ( $tab === 'rooster' ) arrahma_klassen_tab_rooster();
         ?>
       </div>
@@ -10759,6 +10909,77 @@ function arrahma_klassen_tab_docenten(): void {
     echo '<p><button class="button button-primary">Koppelingen opslaan</button></p></form>';
 }
 
+// ── Lesrooster: helpers voor het beheerscherm ────────────────
+
+/**
+ * Schrijft het register weg. Bestond de optie nog niet, dan worden de standaarden hiermee
+ * meegezaaid: arrahma_rooster_register() gaf ze al terug, dus wat hier wegschrijft is compleet.
+ */
+function arrahma_rooster_bewaren( array $register ): void {
+    update_option( ARRAHMA_ROOSTER_OPTION, [
+        'blokken' => $register['blokken'] ?? [],
+        'groepen' => $register['groepen'] ?? [],
+    ], false );
+}
+
+/**
+ * De twee controles die voor elk lesblok en elke lesgroep gelden. Geeft null als het mag,
+ * anders de melding voor het bestuur.
+ *
+ * De lesdagen worden uit de dagtekst afgeleid (arrahma_weekdagen_uit_tekst), dus een dag zonder
+ * herkenbare weekdagnaam levert een groep op die nul lesdagen heeft en waarvan de presentielijst
+ * onbereikbaar is. En wie een dag verzet terwijl er aanwezigheid op de oude dag staat, verliest
+ * die rijen uit de lijsten — ze blijven wel in de database.
+ */
+function arrahma_rooster_dag_controle( string $dag, string $slot, bool $nieuw, bool $bevestigd ): ?string {
+    if ( $dag === '' ) return 'Vul een lesdag in.';
+
+    $weekdagen = arrahma_weekdagen_uit_tekst( $dag );
+    if ( ! $weekdagen ) {
+        return 'Schrijf de lesdag voluit, bijvoorbeeld "Zaterdag" of "Maandag & woensdag". '
+             . 'Afkortingen als "za" worden niet herkend, en dan weet het systeem niet wanneer er les is.';
+    }
+
+    if ( ! $nieuw ) {
+        $kwijt = arrahma_aanwezigheid_buiten_dagen( $slot, $weekdagen );
+        if ( $kwijt > 0 && ! $bevestigd ) {
+            return $kwijt . ' aanwezigheidsregel(s) vallen buiten deze lesdag(en) en verdwijnen uit de '
+                 . 'presentielijst en de kalender (ze blijven wel bewaard). Zet het vinkje aan om door te gaan.';
+        }
+    }
+    return null;
+}
+
+/** Zou dit label gelijk zijn aan dat van een ander blok, groep of eigen les? */
+function arrahma_rooster_label_bezet( string $label, string $negeer = '' ): bool {
+    $sleutel = arrahma_klasnaam_sleutel( $label );
+    foreach ( arrahma_roster_labels() as $id => $bestaand ) {
+        if ( (string) $id === $negeer ) continue;
+        if ( arrahma_klasnaam_sleutel( $bestaand ) === $sleutel ) return true;
+    }
+    return false;
+}
+
+/**
+ * Mag deze roostersleutel echt verwijderd worden? null = ja, anders de reden.
+ *
+ * Uitgeschreven en afgewezen inschrijvingen tellen mee: hun rooster zou anders naar een groep
+ * wijzen die niet meer bestaat. Voor een groep met voorgeschiedenis is archiveren het gereedschap.
+ */
+function arrahma_rooster_verwijder_bezwaar( string $slot ): ?string {
+    $leerlingen = arrahma_slot_aantal_leerlingen( $slot );
+    if ( $leerlingen > 0 ) {
+        return 'Er staan nog ' . $leerlingen . ' inschrijving(en) op deze groep — uitgeschreven leerlingen '
+             . 'van eerdere jaren tellen ook mee. Verplaats ze eerst naar een andere groep, of archiveer deze.';
+    }
+    $aanwezigheid = arrahma_slot_aantal_aanwezigheid( $slot );
+    if ( $aanwezigheid > 0 ) {
+        return 'Er staan nog ' . $aanwezigheid . ' aanwezigheidsregel(s) op deze groep. Archiveer hem; '
+             . 'dan blijft de aanwezigheid bewaard en verdwijnt de groep wel uit de keuzelijsten.';
+    }
+    return null;
+}
+
 // ── Eigen lessen: helpers voor het beheerscherm ──────────────
 
 /** Is deze lesnaam al in gebruik? Vergelijkt los van hoofdletters en dubbele spaties. */
@@ -10791,14 +11012,14 @@ function arrahma_eigen_zichtbaar_opties( string $huidig ): string {
 }
 
 /** Hoeveel inschrijvingen (elke status) horen bij deze les? */
-function arrahma_eigen_aantal_leerlingen( string $slot ): int {
+function arrahma_slot_aantal_leerlingen( string $slot ): int {
     global $wpdb;
     $table = $wpdb->prefix . ARRAHMA_TABLE;
     return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $slot ) );
 }
 
 /** Hoeveel aanwezigheidsrijen horen bij deze les? */
-function arrahma_eigen_aantal_aanwezigheid( string $slot ): int {
+function arrahma_slot_aantal_aanwezigheid( string $slot ): int {
     global $wpdb;
     $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
     return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $slot ) );
@@ -10809,9 +11030,9 @@ function arrahma_eigen_aantal_aanwezigheid( string $slot ): int {
  * dus na het verzetten van een dag verdwijnen die rijen uit presentielijst, kalender en overzicht —
  * ze blijven wel in de database staan.
  */
-function arrahma_eigen_aanwezigheid_buiten_dagen( string $slot, array $weekdagen ): int {
+function arrahma_aanwezigheid_buiten_dagen( string $slot, array $weekdagen ): int {
     global $wpdb;
-    if ( ! $weekdagen ) return arrahma_eigen_aantal_aanwezigheid( $slot );
+    if ( ! $weekdagen ) return arrahma_slot_aantal_aanwezigheid( $slot );
     $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
     $lijst = implode( ',', array_map( 'intval', $weekdagen ) );
     return (int) $wpdb->get_var( $wpdb->prepare(
@@ -10844,8 +11065,13 @@ function arrahma_eigen_aantal_met_gegevens( string $slot, array $groepen ): int 
     ) );
 }
 
-/** Haalt een eigen les uit alle plekken waar hij als roostersleutel kan staan. */
-function arrahma_eigen_opruimen( string $slot ): void {
+/**
+ * Haalt een lesblok, lesgroep of eigen les weg uit alle plekken waar de sleutel kan staan:
+ * klassen, vakanties, lesuitzonderingen, capaciteit, status en docentkoppelingen.
+ *
+ * De rooster-kolom van bestaande inschrijvingen blijft bewust staan — die is de geschiedenis.
+ */
+function arrahma_slot_opruimen( string $slot ): void {
     $klassen = arrahma_klassen();
     foreach ( $klassen as $id => $klas ) {
         if ( ( $klas['slot'] ?? '' ) === $slot ) unset( $klassen[ $id ] );
@@ -10885,18 +11111,254 @@ function arrahma_eigen_opruimen( string $slot ): void {
 
 // ── Eigen lessen: het tabblad ────────────────────────────────
 
-function arrahma_klassen_tab_eigen(): void {
+/** Opmaak van één kaart in het tabblad Lessen. */
+function arrahma_lessen_kaart_stijl( bool $actief = true ): string {
+    return 'background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1rem 1.25rem;margin-bottom:1rem'
+         . ( $actief ? '' : ';opacity:.65' );
+}
+
+/** Kop van een sectie in het tabblad Lessen. */
+function arrahma_lessen_sectie_kop( string $titel, string $uitleg ): void {
+    echo '<h2 style="font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:#2d3a4a;margin:2rem 0 .25rem">'
+        . esc_html( $titel ) . '</h2>'
+        . '<p style="color:#666;max-width:760px;margin:0 0 1rem">' . $uitleg . '</p>';
+}
+
+/**
+ * Regel met de aantallen achter de titel van een kaart, plus de archiefmarkering.
+ * Die aantallen bepalen of verwijderen mag, dus ze horen bij de knoppen in beeld te staan.
+ */
+function arrahma_lessen_aantallen( string $slot, bool $actief ): string {
+    $leerlingen = arrahma_slot_aantal_leerlingen( $slot );
+    $aanwez     = arrahma_slot_aantal_aanwezigheid( $slot );
+    return ( $actief ? '' : ' <span style="color:#a06800;font-weight:400">· gearchiveerd</span>' )
+        . ' <span style="color:#888;font-weight:400">· ' . $leerlingen . ' ' . ( $leerlingen === 1 ? 'leerling' : 'leerlingen' )
+        . ' · ' . $aanwez . ' aanwezigheidsregels</span>';
+}
+
+/** Archiveer-, heractiveer- en verwijderknoppen onder een kaart, met de reden als het niet mag. */
+function arrahma_lessen_knoppen( string $voorvoegsel, string $slot, bool $actief ): void {
+    $bezwaar = arrahma_rooster_verwijder_bezwaar( $slot );
+
+    echo '<p style="margin:.75rem 0 0;display:flex;gap:.5rem;flex-wrap:wrap">';
+    echo arrahma_klassen_form_open( $actief ? $voorvoegsel . '_archiveren' : $voorvoegsel . '_heractiveren', ' style="display:inline"' )
+        . '<input type="hidden" name="slot" value="' . esc_attr( $slot ) . '">'
+        . '<button class="button">' . ( $actief ? 'Archiveren' : 'Weer in gebruik nemen' ) . '</button></form>';
+
+    if ( $bezwaar === null ) {
+        echo arrahma_klassen_form_open( $voorvoegsel . '_verwijderen', ' style="display:inline" onsubmit="return confirm(\'Definitief verwijderen? Dit kan niet ongedaan worden gemaakt.\')"' )
+            . '<input type="hidden" name="slot" value="' . esc_attr( $slot ) . '">'
+            . '<button class="button" style="color:#d32f2f;border-color:#d32f2f">Verwijderen</button></form>';
+    } else {
+        echo '<button class="button" disabled title="' . esc_attr( $bezwaar ) . '">Verwijderen</button>';
+    }
+    echo '</p>';
+
+    if ( $bezwaar !== null ) {
+        echo '<p class="description" style="margin:.5rem 0 0">' . esc_html( $bezwaar ) . '</p>';
+    }
+}
+
+/** Het vinkje dat nodig is zodra er gegevens of aanwezigheid in het geding zijn. */
+function arrahma_lessen_bevestiging(): void {
+    echo '<p style="margin:.75rem 0 0"><label style="color:#666;font-size:.9rem">'
+        . '<input type="checkbox" name="bevestig" value="1"> Ja, ik weet het zeker '
+        . '(nodig als er aanwezigheid of gegevens in het geding zijn)</label></p>';
+}
+
+function arrahma_klassen_tab_lessen(): void {
+    echo '<p style="color:#666;max-width:760px">Hier staat het hele lesaanbod: de lesblokken voor de kinderen, de lesgroepen '
+        . 'voor broeders en zusters, en de eigen lessen. Je kunt groepen toevoegen, de dag of tijd aanpassen, ze archiveren '
+        . 'en — zolang er niemand meer in zit — verwijderen.</p>'
+        . '<p style="color:#666;max-width:760px"><strong>Capaciteit en status</strong> (open, gesloten, alleen via link) stel je in bij '
+        . '<a href="' . esc_url( admin_url( 'admin.php?page=arrahma-instellingen' ) ) . '">Instellingen</a>, waar ze voor álle groepen '
+        . 'bij elkaar staan. Docenten koppel je op het tabblad <em>Docenten</em>.</p>';
+
+    arrahma_klassen_sectie_blokken();
+    arrahma_klassen_sectie_groepen();
+    arrahma_klassen_sectie_eigen();
+    arrahma_klassen_sectie_herstel();
+}
+
+/** Sectie "Kinderen — lesblokken". */
+function arrahma_klassen_sectie_blokken(): void {
+    $blokken = arrahma_kinderen_blokken();
+
+    arrahma_lessen_sectie_kop( 'Kinderen — lesblokken',
+        'Een lesblok is een vast moment waarop de kinderen lesdagen hebben. De <strong>lesdag(en)</strong> bepalen '
+        . 'wanneer er les is en dus ook wanneer de presentielijst bestaat: schrijf ze voluit, bijvoorbeeld '
+        . '<code>Zaterdag &amp; zondag</code>. Meerdere dagen in één blok mag.' );
+
+    foreach ( $blokken as $slot => $blok ) {
+        $actief = ! empty( $blok['actief'] );
+        $dagen  = arrahma_slot_weekdagen( $slot );
+
+        echo '<div style="' . arrahma_lessen_kaart_stijl( $actief ) . '">'
+            . arrahma_klassen_form_open( 'blok_opslaan' )
+            . '<input type="hidden" name="slot" value="' . esc_attr( $slot ) . '">'
+            . '<h3 style="margin:0 0 .75rem;font-size:1.05rem">' . esc_html( arrahma_roster_label( $slot ) )
+            . arrahma_lessen_aantallen( $slot, $actief ) . '</h3>';
+
+        echo '<table class="form-table" style="margin:0"><tbody>'
+            . '<tr><th scope="row" style="width:160px"><label>Lesdag(en)</label></th><td>'
+            . '<input type="text" name="dag" value="' . esc_attr( (string) ( $blok['dag'] ?? '' ) ) . '" maxlength="60" class="regular-text" required>'
+            . '<p class="description">Voluit, bijv. <code>Zaterdag &amp; zondag</code>. Hieruit volgt op welke dagen er les is.'
+            . ( $dagen ? '' : ' <strong style="color:#d32f2f">Nu herkent het systeem geen enkele lesdag.</strong>' ) . '</p></td></tr>'
+            . '<tr><th scope="row"><label>Tijd</label></th><td>'
+            . '<input type="text" name="tijd" value="' . esc_attr( (string) ( $blok['tijd'] ?? '' ) ) . '" maxlength="20" class="regular-text" placeholder="09:00–11:00" required></td></tr>'
+            . '<tr><th scope="row"><label>Blokaanduiding</label></th><td>'
+            . '<input type="text" name="blok" value="' . esc_attr( (string) ( $blok['blok'] ?? '' ) ) . '" maxlength="20" class="regular-text" placeholder="blok 1">'
+            . '<p class="description">Alleen nodig als meerdere blokken dezelfde dagen hebben; komt achter de omschrijving te staan.</p></td></tr>'
+            . '</tbody></table>';
+
+        arrahma_lessen_bevestiging();
+        echo '<p style="margin:.75rem 0 0"><button class="button button-primary">Opslaan</button></p></form>';
+        arrahma_lessen_knoppen( 'blok', $slot, $actief );
+        echo '</div>';
+    }
+
+    if ( count( $blokken ) >= ARRAHMA_ROOSTER_MAX ) {
+        echo '<p><em>Het maximum van ' . (int) ARRAHMA_ROOSTER_MAX . ' lesblokken is bereikt.</em></p>';
+        return;
+    }
+
+    echo '<div style="' . arrahma_lessen_kaart_stijl() . '"><h3 style="margin:0 0 .75rem;font-size:1.05rem">Nieuw lesblok</h3>'
+        . arrahma_klassen_form_open( 'blok_toevoegen' )
+        . '<table class="form-table" style="margin:0"><tbody>'
+        . '<tr><th scope="row" style="width:160px"><label for="blok-dag">Lesdag(en)</label></th><td>'
+        . '<input id="blok-dag" type="text" name="dag" maxlength="60" class="regular-text" placeholder="Zaterdag &amp; zondag" required>'
+        . '<p class="description">Voluit schrijven; hieruit volgt op welke dagen er les is.</p></td></tr>'
+        . '<tr><th scope="row"><label for="blok-tijd">Tijd</label></th><td>'
+        . '<input id="blok-tijd" type="text" name="tijd" maxlength="20" class="regular-text" placeholder="09:00–11:00" required></td></tr>'
+        . '<tr><th scope="row"><label for="blok-blok">Blokaanduiding</label></th><td>'
+        . '<input id="blok-blok" type="text" name="blok" maxlength="20" class="regular-text" placeholder="blok 1"></td></tr>'
+        . '</tbody></table>'
+        . '<p style="margin:.75rem 0 0"><button class="button button-primary">Lesblok toevoegen</button></p></form></div>';
+}
+
+/** Sectie "Lesgroepen — jongeren & volwassenen". */
+function arrahma_klassen_sectie_groepen(): void {
+    $groepen     = arrahma_groepen();
+    $doelgroepen = array_diff( arrahma_active_categories(), [ 'kinderen' ] );
+    $labels      = arrahma_category_labels();
+
+    arrahma_lessen_sectie_kop( 'Lesgroepen — jongeren &amp; volwassenen',
+        'Een lesgroep koppelt een doelgroep en een niveau aan één vast lesmoment, zodat de deelnemer op het '
+        . 'formulier in één keer niveau én lesmoment kiest. De niveaus zelf staan vast in de plugin; welke je kunt '
+        . 'kiezen hangt af van de doelgroep.' );
+
+    foreach ( $groepen as $slot => $groep ) {
+        $actief    = ! empty( $groep['actief'] );
+        $categorie = (string) ( $groep['categorie'] ?? '' );
+        $dagen     = arrahma_slot_weekdagen( $slot );
+        $heeft_leerlingen = arrahma_slot_aantal_leerlingen( $slot ) > 0;
+
+        echo '<div style="' . arrahma_lessen_kaart_stijl( $actief ) . '">'
+            . arrahma_klassen_form_open( 'groep_opslaan' )
+            . '<input type="hidden" name="slot" value="' . esc_attr( $slot ) . '">'
+            . '<h3 style="margin:0 0 .75rem;font-size:1.05rem">' . esc_html( arrahma_slot_naam( $slot ) )
+            . arrahma_lessen_aantallen( $slot, $actief ) . '</h3>';
+
+        echo '<table class="form-table" style="margin:0"><tbody>'
+            . '<tr><th scope="row" style="width:160px"><label>Doelgroep</label></th><td>';
+        if ( $heeft_leerlingen ) {
+            echo '<strong>' . esc_html( $labels[ $categorie ] ?? $categorie ) . '</strong>'
+                . '<input type="hidden" name="categorie" value="' . esc_attr( $categorie ) . '">'
+                . '<p class="description">Deze groep heeft al leerlingen, dus de doelgroep staat vast. '
+                . 'Maak een nieuwe groep aan en verplaats ze daarheen als het anders moet.</p>';
+        } else {
+            echo '<select name="categorie">';
+            foreach ( $doelgroepen as $cat ) {
+                echo '<option value="' . esc_attr( $cat ) . '"' . selected( $categorie, $cat, false ) . '>' . esc_html( $labels[ $cat ] ?? $cat ) . '</option>';
+            }
+            echo '</select><p class="description">Bepaalt ook welke niveaus kunnen. Wissel je van doelgroep, kies dan ook een passend niveau.</p>';
+        }
+        echo '</td></tr>';
+
+        echo '<tr><th scope="row"><label>Niveau</label></th><td><select name="niveau">';
+        foreach ( arrahma_niveaus_voor_categorie( $categorie ) as $waarde => $label ) {
+            echo '<option value="' . esc_attr( $waarde ) . '"' . selected( (string) ( $groep['niveau'] ?? '' ), $waarde, false ) . '>' . esc_html( $label ) . '</option>';
+        }
+        echo '</select></td></tr>'
+            . '<tr><th scope="row"><label>Lesdag(en)</label></th><td>'
+            . '<input type="text" name="dag" value="' . esc_attr( (string) ( $groep['dag'] ?? '' ) ) . '" maxlength="60" class="regular-text" required>'
+            . '<p class="description">Voluit, bijv. <code>Zondag</code>.'
+            . ( $dagen ? '' : ' <strong style="color:#d32f2f">Nu herkent het systeem geen enkele lesdag.</strong>' ) . '</p></td></tr>'
+            . '<tr><th scope="row"><label>Tijd</label></th><td>'
+            . '<input type="text" name="tijd" value="' . esc_attr( (string) ( $groep['tijd'] ?? '' ) ) . '" maxlength="20" class="regular-text" placeholder="19:00–20:30" required></td></tr>'
+            . '</tbody></table>';
+
+        arrahma_lessen_bevestiging();
+        echo '<p style="margin:.75rem 0 0"><button class="button button-primary">Opslaan</button></p></form>';
+        arrahma_lessen_knoppen( 'groep', $slot, $actief );
+        echo '</div>';
+    }
+
+    if ( count( $groepen ) >= ARRAHMA_ROOSTER_MAX ) {
+        echo '<p><em>Het maximum van ' . (int) ARRAHMA_ROOSTER_MAX . ' lesgroepen is bereikt.</em></p>';
+        return;
+    }
+
+    // Het niveauveld hoort bij de gekozen doelgroep, dus de lijsten gaan mee naar de browser.
+    $niveaus_json = wp_json_encode( array_map( 'arrahma_niveaus_voor_categorie', array_combine( $doelgroepen, $doelgroepen ) ) );
+
+    echo '<div style="' . arrahma_lessen_kaart_stijl() . '"><h3 style="margin:0 0 .75rem;font-size:1.05rem">Nieuwe lesgroep</h3>'
+        . arrahma_klassen_form_open( 'groep_toevoegen' )
+        . '<table class="form-table" style="margin:0"><tbody>'
+        . '<tr><th scope="row" style="width:160px"><label for="groep-cat">Doelgroep</label></th><td>'
+        . '<select id="groep-cat" name="categorie">';
+    foreach ( $doelgroepen as $cat ) {
+        echo '<option value="' . esc_attr( $cat ) . '">' . esc_html( $labels[ $cat ] ?? $cat ) . '</option>';
+    }
+    echo '</select></td></tr>'
+        . '<tr><th scope="row"><label for="groep-niveau">Niveau</label></th><td>'
+        . '<select id="groep-niveau" name="niveau"></select></td></tr>'
+        . '<tr><th scope="row"><label for="groep-dag">Lesdag(en)</label></th><td>'
+        . '<input id="groep-dag" type="text" name="dag" maxlength="60" class="regular-text" placeholder="Zondag" required>'
+        . '<p class="description">Voluit schrijven; hieruit volgt op welke dagen er les is.</p></td></tr>'
+        . '<tr><th scope="row"><label for="groep-tijd">Tijd</label></th><td>'
+        . '<input id="groep-tijd" type="text" name="tijd" maxlength="20" class="regular-text" placeholder="19:00–20:30" required></td></tr>'
+        . '</tbody></table>'
+        . '<p style="margin:.75rem 0 0"><button class="button button-primary">Lesgroep toevoegen</button></p></form></div>';
+
+    echo '<script>(function(){'
+        . 'var niveaus = ' . $niveaus_json . ';'
+        . 'var cat = document.getElementById("groep-cat"), niv = document.getElementById("groep-niveau");'
+        . 'if (!cat || !niv) return;'
+        . 'function vul(){ var lijst = niveaus[cat.value] || {}; niv.innerHTML = "";'
+        . ' Object.keys(lijst).forEach(function(k){ var o = document.createElement("option"); o.value = k; o.textContent = lijst[k]; niv.appendChild(o); }); }'
+        . 'cat.addEventListener("change", vul); vul();'
+        . '})();</script>';
+}
+
+/** Sectie "Rooster terugzetten naar de standaard". */
+function arrahma_klassen_sectie_herstel(): void {
+    if ( get_option( ARRAHMA_ROOSTER_OPTION, null ) === null ) return;   // nog niets aangepast
+
+    echo '<h2 style="font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:#2d3a4a;margin:2rem 0 .25rem">Rooster terugzetten</h2>'
+        . '<div style="' . arrahma_lessen_kaart_stijl() . '">'
+        . '<p style="margin:0 0 .75rem;color:#666">Zet de lesblokken en lesgroepen terug naar de standaard uit de plugin. '
+        . 'Zelf toegevoegde blokken en groepen verdwijnen daarmee uit de keuzelijsten; hun leerlingen en aanwezigheid '
+        . 'blijven in de database staan. Eigen lessen blijven ongemoeid.</p>'
+        . arrahma_klassen_form_open( 'rooster_herstellen' )
+        . '<p style="margin:0"><label>Typ <code>HERSTEL</code> om te bevestigen: '
+        . '<input type="text" name="bevestig_tekst" class="regular-text" style="max-width:140px" autocomplete="off"></label> '
+        . '<button class="button">Terugzetten</button></p></form></div>';
+}
+
+function arrahma_klassen_sectie_eigen(): void {
     $lessen = arrahma_eigen_lessen();
     $kaart  = 'background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1rem 1.25rem;margin-bottom:1rem';
 
-    echo '<p style="color:#666;max-width:760px">Een <strong>eigen les</strong> is een les die niet in het Arabisch onderwijs past — '
-        . 'bijvoorbeeld een Qur\'an muraja\'a-les waar je alleen namen en telefoonnummers bijhoudt. Hij werkt verder als elke andere groep: '
-        . 'je kunt er klassen in maken, aanwezigheid bijhouden, vakanties op zetten en docenten aan koppelen (tabblad <em>Docenten</em>).<br>'
-        . 'Deelnemers voeg je met de hand toe via <strong>Beheer</strong> op de docentenpagina; eigen lessen staan niet op het inschrijfformulier.</p>';
+    arrahma_lessen_sectie_kop( 'Eigen lessen',
+        'Een <strong>eigen les</strong> is een les die niet in het Arabisch onderwijs past — bijvoorbeeld een '
+        . 'Qur\'an muraja\'a-les waar je alleen namen en telefoonnummers bijhoudt. Anders dan bij de blokken en groepen '
+        . 'hierboven kies je per les welke gegevens je bijhoudt, en staat de capaciteit, de prijs en de zichtbaarheid '
+        . 'bij de les zelf in plaats van bij Instellingen.' );
 
     foreach ( $lessen as $slot => $les ) {
-        $aantal  = arrahma_eigen_aantal_leerlingen( $slot );
-        $aanwez  = arrahma_eigen_aantal_aanwezigheid( $slot );
+        $aantal  = arrahma_slot_aantal_leerlingen( $slot );
+        $aanwez  = arrahma_slot_aantal_aanwezigheid( $slot );
         $dagen   = arrahma_slot_weekdagen( $slot );
         $actief  = ! empty( $les['actief'] );
 
