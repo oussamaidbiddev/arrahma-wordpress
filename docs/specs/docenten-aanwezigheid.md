@@ -104,12 +104,50 @@ Huisstijl (`arrahma_docenten_css()`): Open Sans; Roboto Slab alleen voor datums 
 leisteen / rood, altijd samen met een icoon of letter. Lettertypen komen van de site zelf (geen Google-verzoek).
 Alles afgeschermd onder `.arr-doc`. De pagina-URL wordt vastgelegd in optie `arrahma_docenten_url`.
 
+### Het lesrooster is data (1.26.0–1.28.0)
+
+De lesblokken voor kinderen en de lesgroepen voor broeders en zusters stonden hard in
+`arrahma_kinderen_blokken()` en `arrahma_groepen()`; een lestijd verzetten was een pluginupdate.
+Sinds 1.26.0 leest de plugin ze uit optie `arrahma_rooster`
+(`[ 'blokken' => [ sleutel => record ], 'groepen' => [ sleutel => record ] ]`), beheerd onder
+*Inschrijvingen → Klassen & docenten → **Lessen***.
+
+- **Luie zaaiing.** Ontbreekt de optie, dan gelden `arrahma_standaard_blokken()` /
+  `arrahma_standaard_groepen()` en wordt er niets geschreven. De optie wissen is dus de reset naar
+  de standaard (knop *Rooster terugzetten*, bevestigen met het woord `HERSTEL`). Geen migratie: de
+  plugin wordt bijgewerkt door het bestand te vervangen, waarbij de activatiehook niet loopt.
+  Keerzijde: bestaat de optie, dan voegt een nieuwe pluginversie geen groepen meer toe.
+- **Aanroepplekken onveranderd.** `arrahma_groepen()` en `arrahma_kinderen_blokken()` houden hun
+  vorm en krijgen alleen `$ook_gearchiveerd = true`; de 21 consumenten merken er niets van. Alleen
+  het formulier vraagt om `false`.
+- **Beheren**: per blok dag, tijd en blokaanduiding; per groep doelgroep, niveau, dag en tijd.
+  Capaciteit en status blijven bij *Instellingen*, docenten bij *Docenten* — één plek per ding.
+  Niveaus blijven vast in de code; `arrahma_niveaus_voor_categorie()` bepaalt welke bij een
+  doelgroep horen, en de niveaulijst in het formulier volgt de gekozen doelgroep. De doelgroep van
+  een groep met leerlingen staat vast, anders loopt hun `inschrijving_voor` uit de pas.
+- **Verwijderen** kan alleen bij nul inschrijvingen (uitgeschreven leerlingen van eerdere jaren
+  tellen mee) en nul aanwezigheid; anders staat de knop uit met de reden erbij en is archiveren de
+  weg. Een echte verwijdering ruimt klassen, vakanties, lesuitzonderingen, caps/statussen en
+  docentkoppelingen op via `arrahma_slot_opruimen()`. De `rooster`-kolom van bestaande
+  inschrijvingen blijft staan: dat is de geschiedenis.
+- **Archiveren overstemt de status** uit Instellingen: een gearchiveerde groep neemt niets meer aan.
+- **Sleutels** van nieuwe blokken en groepen zijn ondoorzichtig (`blok_` / `groep_` plus tien hex)
+  en worden nooit hergebruikt, net als bij klassen en eigen lessen.
+- **Dichte randen.** Omdat een sleutel nu kan verdwijnen, faalt onbekend voortaan dicht:
+  `arrahma_default_slot_status()` geeft `verborgen`, `arrahma_slot_accepts_signups()` weigert een
+  sleutel die niet in `arrahma_roster_labels()` staat (beide inschrijfpaden), en `slotStatusVoor()`
+  in het formulier doet hetzelfde. En "staat niet in `arrahma_groepen()`" betekent niet langer
+  stilzwijgend *kinderen*: `arrahma_slot_is_kinderblok()` beslist dat, met "Onbekende groep" als
+  neutrale uitkomst.
+
 ### Eigen lessen (1.23.0)
 
 Lessen die niet in het Arabisch onderwijs passen — bijvoorbeeld Qur'an muraja'a — maakt het bestuur
-zelf aan onder *Inschrijvingen → Klassen & docenten → **Eigen lessen***. Zo'n les is gewoon een
-roostersleutel, dus aanwezigheid, klassen, vakanties, capaciteit en de docentkoppeling werken er
-zonder meer op.
+zelf aan onder *Inschrijvingen → Klassen & docenten → **Lessen***, in de sectie *Eigen lessen*
+(tot 1.27.0 een eigen tabblad). Zo'n les is gewoon een roostersleutel, dus aanwezigheid, klassen,
+vakanties, capaciteit en de docentkoppeling werken er zonder meer op. Anders dan bij blokken en
+groepen kies je per eigen les welke velden je bijhoudt, en staan capaciteit, prijs en zichtbaarheid
+bij de les zelf.
 
 - **Opslag**: optie `arrahma_eigen_lessen` = `[ 'eigen_<10 hex>' => [ naam, dag, tijd, velden[],
   cap, actief ] ]`. De sleutel is bewust ondoorzichtig: overal gaat een slot door `sanitize_key()`,

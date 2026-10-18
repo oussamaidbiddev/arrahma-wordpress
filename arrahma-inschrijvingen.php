@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.27.0
+ * Version:     1.28.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,11 +17,11 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.27.0' );
+define( 'ARRAHMA_VERSION',     '1.28.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
-// Moeten gelijk blijven aan ROOSTER_CAP / GROEP_CAP in index.html.
+// Het formulier krijgt ze mee via arrahma_form_config(), dus er is niets handmatig gelijk te houden.
 define( 'ARRAHMA_ROOSTER_CAP', 30 ); // kinderen — per lesdagen-tijdslot
 define( 'ARRAHMA_GROEP_CAP',   20 ); // jongeren & volwassenen — per lesgroep
 
@@ -60,7 +60,6 @@ define( 'ARRAHMA_STARTDATUM_MAX', 80 );
 // Lesgroepen met status 'op_uitnodiging' verschijnen alleen als de bezoeker hun sleutel
 // meekrijgt in de URL: ?toegang=br_volw_n5_zo (meerdere gescheiden door komma's).
 // Bewust géén beveiliging — wie de link heeft, mag inschrijven.
-// Moet gelijk blijven aan TOEGANG_PARAM in index.html.
 define( 'ARRAHMA_TOEGANG_PARAM', 'toegang' );
 
 // Ouderavond-uitnodiging: prefill-doelvelden op het Google Form (zie docs/wayfinder/tickets/parent-meeting-emails/01-create-google-form.md)
@@ -320,6 +319,44 @@ function arrahma_groep_label( string $key ): string {
     $dag  = trim( (string) ( $g['dag'] ?? '' ) . ' ' . (string) ( $g['tijd'] ?? '' ) );
     $goed = arrahma_niveau_label( (string) ( $g['niveau'] ?? '' ) );
     return $dag !== '' ? $dag . ' — ' . $goed : $goed;
+}
+
+/**
+ * Toelichting per niveau, zoals het inschrijfformulier die onder de titel toont.
+ *
+ * Stond tot 1.28.0 als NIVEAU_OMSCHRIJVING/NIVEAU_TITEL in de JS van het formulier, naast
+ * arrahma_niveau_labels() in PHP. Nu één bron: de JS krijgt dit via het configblok mee.
+ */
+function arrahma_niveau_omschrijvingen(): array {
+    return [
+        'instroom'  => 'Letters herkennen, uitspraak en eerste schrijfoefeningen',
+        'basis'     => 'Woorden lezen en schrijven, woordenschat opbouwen',
+        'gevorderd' => 'Teksten lezen, gesprekken, schrijven en basisgrammatica',
+
+        'n1' => 'Je start bij de basis van de Arabische taal. Je leert het Arabische alfabet, de letters, klanken en uitspraak en maakt een begin met lezen en schrijven.',
+        'n2' => 'Je kent en herkent de Arabische letters en hebt al enige basis, maar leest nog niet zelfstandig en vloeiend. Je werkt verder aan het verbinden van letters, uitspraak en het steeds vlotter lezen van woorden en korte teksten.',
+        'n3' => 'Je kunt Arabische teksten lezen en gaat verder met woordenschat, tekstbegrip en de basisprincipes van de Arabische grammatica.',
+        'n4' => 'Je beschikt over basiskennis van de Arabische grammatica. Je verdiept deze kennis en leert grammaticale regels praktisch toe te passen bij het lezen, begrijpen en verwerken van Arabische teksten.',
+        'n5' => 'Gevorderd niveau voor deelnemers met voldoende basiskennis van de Arabische taal en grammatica. Voor deelname gelden instapvoorwaarden en vindt vooraf een niveautoets plaats.',
+
+        'z_basis'     => 'Je start bij de basis van de Arabische taal. Je leert het Arabische alfabet, de letters, klanken en uitspraak en maakt een begin met lezen en schrijven.',
+        'z_gevorderd' => 'Je kent en herkent de Arabische letters en kunt al lezen. Vanuit deze basis ga je verder de diepte in met leesvaardigheid, woordenschat, begrip, schrijven en verdere ontwikkeling van de Arabische taal.',
+    ];
+}
+
+/** Titel plus toelichting per niveau, in de vorm die het formulier gebruikt. */
+function arrahma_niveaus_met_tekst( array $niveaus ): array {
+    $teksten = arrahma_niveau_omschrijvingen();
+    $uit     = [];
+    foreach ( $niveaus as $sleutel => $titel ) {
+        $uit[ $sleutel ] = [ 'titel' => $titel, 'tekst' => (string) ( $teksten[ $sleutel ] ?? '' ) ];
+    }
+    return $uit;
+}
+
+/** De drie kinderniveaus met hun toelichting, voor stap 2 van het formulier. */
+function arrahma_kinderen_niveaus(): array {
+    return arrahma_niveaus_met_tekst( arrahma_niveaus_voor_categorie( 'kinderen' ) );
 }
 
 /** Niveaus die bij een doelgroep horen; de lijst zelf staat vast in arrahma_niveau_labels(). */
@@ -5010,8 +5047,19 @@ function arrahma_inschrijven_shortcode(): string {
  * die staan niet op het formulier (zie arrahma_eigen_lessen()).
  */
 function arrahma_form_config(): string {
+    // Lesblokken voor kinderen, met dag en tijd apart: het formulier toont ze als losse regels.
+    // Gearchiveerde blokken gaan niet mee — die bestaan voor de bezoeker niet.
+    $kinderblokken = [];
+    foreach ( arrahma_kinderen_blokken( false ) as $sleutel => $blok ) {
+        $kinderblokken[ $sleutel ] = [
+            'dag'  => (string) ( $blok['dag'] ?? '' ),
+            'tijd' => (string) ( $blok['tijd'] ?? '' ),
+            'blok' => (string) ( $blok['blok'] ?? '' ),
+        ];
+    }
+
     $groepen = [];
-    foreach ( arrahma_groepen() as $sleutel => $groep ) {
+    foreach ( arrahma_groepen( false ) as $sleutel => $groep ) {
         $groepen[ $sleutel ] = [
             'categorie' => $groep['categorie'],
             'niveau'    => $groep['niveau'],
@@ -5047,7 +5095,10 @@ function arrahma_form_config(): string {
         'roosterCap'       => ARRAHMA_ROOSTER_CAP,
         'groepCap'         => ARRAHMA_GROEP_CAP,
         'toegangParam'     => ARRAHMA_TOEGANG_PARAM,
-        'kinderenRoosters' => array_keys( arrahma_kinderen_blokken() ),
+        'kinderenRoosters' => array_keys( $kinderblokken ),
+        'kinderenBlokken'  => $kinderblokken,
+        'niveausKinderen'  => arrahma_kinderen_niveaus(),
+        'niveaus'          => arrahma_niveaus_met_tekst( arrahma_niveau_labels() ),
         'groepen'          => $groepen,
         'eigenLessen'      => $eigen,
         'prijzen'          => [
@@ -5619,33 +5670,9 @@ function arrahma_form_html(): string {
       <strong>Let op:</strong> Dit is alleen een indicatie. Na inschrijving zal de vereniging ook een eigen toetsing van het niveau uitvoeren om in de juiste groep in te delen.
     </div>
 
-    <div class="msf-radio-group">
-
-      <label class="msf-radio-card">
-        <input type="radio" name="niveau" value="instroom">
-        <div class="msf-radio-card-text">
-          <strong>Instroomniveau</strong>
-          <span>Letters herkennen, uitspraak en eerste schrijfoefeningen</span>
-        </div>
-      </label>
-
-      <label class="msf-radio-card">
-        <input type="radio" name="niveau" value="basis">
-        <div class="msf-radio-card-text">
-          <strong>Basisniveau</strong>
-          <span>Woorden lezen en schrijven, woordenschat opbouwen</span>
-        </div>
-      </label>
-
-      <label class="msf-radio-card">
-        <input type="radio" name="niveau" value="gevorderd">
-        <div class="msf-radio-card-text">
-          <strong>Gevorderd niveau</strong>
-          <span>Teksten lezen, gesprekken, schrijven en basisgrammatica</span>
-        </div>
-      </label>
-
-    </div>
+    <!-- Gevuld door renderKinderenNiveaus() uit CFG.niveausKinderen, zodat de lijst dezelfde
+         bron heeft als de rest van de plugin. -->
+    <div class="msf-radio-group" id="niveauKinderenLijst"></div>
     </div><!-- /#niveauKinderen -->
 
     <p class="msf-step-error" id="error-stap3">Kies een niveau om verder te gaan.</p>
@@ -5665,49 +5692,9 @@ function arrahma_form_html(): string {
       De lessen vinden plaats op <strong>twee vaste lesdagen per week</strong>. Je volgt beide dagen van het gekozen rooster. Dit is een <strong>voorkeur</strong> — de vereniging deelt je definitief in op basis van beschikbaarheid.
     </div>
 
-    <div class="msf-radio-group">
-
-      <label class="msf-radio-card">
-        <input type="radio" name="rooster" value="za_zo_blok1">
-        <div class="msf-radio-card-text">
-          <strong>Zaterdag &amp; zondag</strong>
-          <span>Blok 1 — 09:00 – 11:00</span>
-        </div>
-      </label>
-
-      <label class="msf-radio-card">
-        <input type="radio" name="rooster" value="za_zo_blok2">
-        <div class="msf-radio-card-text">
-          <strong>Zaterdag &amp; zondag</strong>
-          <span>Blok 2 — 11:15 – 13:15</span>
-        </div>
-      </label>
-
-      <label class="msf-radio-card">
-        <input type="radio" name="rooster" value="za_zo_blok3">
-        <div class="msf-radio-card-text">
-          <strong>Zaterdag &amp; zondag</strong>
-          <span>Blok 3 — 13:30 – 15:30</span>
-        </div>
-      </label>
-
-      <label class="msf-radio-card">
-        <input type="radio" name="rooster" value="ma_wo">
-        <div class="msf-radio-card-text">
-          <strong>Maandag &amp; woensdag</strong>
-          <span>15:30 – 17:30</span>
-        </div>
-      </label>
-
-      <label class="msf-radio-card">
-        <input type="radio" name="rooster" value="di_do">
-        <div class="msf-radio-card-text">
-          <strong>Dinsdag &amp; donderdag</strong>
-          <span>15:30 – 17:30</span>
-        </div>
-      </label>
-
-    </div>
+    <!-- Gevuld door renderKinderenBlokken() uit CFG.kinderenBlokken: het bestuur beheert de
+         lesblokken in wp-admin, dus ze mogen hier niet vast in de opmaak staan. -->
+    <div class="msf-radio-group" id="kinderenBlokkenLijst"></div>
     <p class="msf-step-error" id="error-stap4">Kies een voorkeur voor de lesdagen om verder te gaan.</p>
 
     <div class="msf-nav">
@@ -6069,7 +6056,7 @@ function arrahma_form_js(): string {
   // Lesgroepen met status 'op_uitnodiging' staan niet publiek op het formulier. Ze verschijnen
   // alleen als hun sleutel in de URL staat: ?toegang=br_volw_n5_zo (meerdere met komma's ertussen).
   // Bewust géén beveiliging: wie de link heeft, mag inschrijven — de server accepteert deze
-  // groepen dan ook gewoon. Moet gelijk blijven aan ARRAHMA_TOEGANG_PARAM in de plugin.
+  // groepen dan ook gewoon.
   const TOEGANG_PARAM = CFG.toegangParam;
 
   const toegangsCodes = (() => {
@@ -6129,11 +6116,13 @@ function arrahma_form_js(): string {
   function slotIsSelectable(key) { return slotStatusVoor(key) === 'open'; }
 
   // ══════════════════════════════════════════════════════════
-  //  LESGROEPEN — jongeren & volwassenen (briefing 2026–2027)
-  //  Moet gelijk blijven aan arrahma_groepen() in arrahma-inschrijvingen.php.
+  //  LESGROEPEN, LESBLOKKEN EN NIVEAUS
+  //  Alles hieronder komt uit het configblok dat arrahma_form_config() meestuurt; het rooster
+  //  wordt beheerd in wp-admin, dus hier staat niets vast.
   // ══════════════════════════════════════════════════════════
   const GROEP_CAP         = CFG.groepCap;
   const KINDEREN_ROOSTERS = CFG.kinderenRoosters;
+  const KINDEREN_BLOKKEN  = CFG.kinderenBlokken || {};
   const NIVEAUTOETS_EMAIL = 'communicatie@vereniging-arrahma.nl';
 
   function capForKey(key) {
@@ -6142,25 +6131,11 @@ function arrahma_form_js(): string {
     return KINDEREN_ROOSTERS.includes(key) ? ROOSTER_CAP : GROEP_CAP;
   }
 
-  const NIVEAU_OMSCHRIJVING = {
-    n1: 'Je start bij de basis van de Arabische taal. Je leert het Arabische alfabet, de letters, klanken en uitspraak en maakt een begin met lezen en schrijven.',
-    n2: 'Je kent en herkent de Arabische letters en hebt al enige basis, maar leest nog niet zelfstandig en vloeiend. Je werkt verder aan het verbinden van letters, uitspraak en het steeds vlotter lezen van woorden en korte teksten.',
-    n3: 'Je kunt Arabische teksten lezen en gaat verder met woordenschat, tekstbegrip en de basisprincipes van de Arabische grammatica.',
-    n4: 'Je beschikt over basiskennis van de Arabische grammatica. Je verdiept deze kennis en leert grammaticale regels praktisch toe te passen bij het lezen, begrijpen en verwerken van Arabische teksten.',
-    n5: 'Gevorderd niveau voor deelnemers met voldoende basiskennis van de Arabische taal en grammatica. Voor deelname gelden instapvoorwaarden en vindt vooraf een niveautoets plaats.',
-    z_basis: 'Je start bij de basis van de Arabische taal. Je leert het Arabische alfabet, de letters, klanken en uitspraak en maakt een begin met lezen en schrijven.',
-    z_gevorderd: 'Je kent en herkent de Arabische letters en kunt al lezen. Vanuit deze basis ga je verder de diepte in met leesvaardigheid, woordenschat, begrip, schrijven en verdere ontwikkeling van de Arabische taal.',
-  };
-
-  const NIVEAU_TITEL = {
-    n1: 'Niveau 1 — Alif Baa | Basis',
-    n2: 'Niveau 2 — Letters herkennen & leesvaardigheid',
-    n3: 'Niveau 3 — Lezen & basisgrammatica',
-    n4: 'Niveau 4 — Grammatica toepassen & tekstverwerking',
-    n5: 'Niveau 5 — al-Ājurrūmiyyah',
-    z_basis: 'Basis — Alif Baa',
-    z_gevorderd: 'Gevorderd Arabisch',
-  };
+  // Titels en toelichtingen komen uit PHP (arrahma_niveau_labels + arrahma_niveau_omschrijvingen),
+  // zodat een niveau maar op één plek beschreven staat.
+  const NIVEAUS = CFG.niveaus || {};
+  function niveauTitel(sleutel) { return (NIVEAUS[sleutel] || {}).titel || sleutel; }
+  function niveauTekst(sleutel) { return (NIVEAUS[sleutel] || {}).tekst || ''; }
 
   // toets: true => geen directe inschrijving, eerst niveautoets aanvragen.
   const GROEPEN = CFG.groepen;
@@ -6188,8 +6163,8 @@ function arrahma_form_js(): string {
 
     keys.forEach(key => {
       const g       = GROEPEN[key];
-      const titel   = NIVEAU_TITEL[g.niveau] || g.niveau;
-      const omschr  = NIVEAU_OMSCHRIJVING[g.niveau] || '';
+      const titel   = niveauTitel(g.niveau);
+      const omschr  = niveauTekst(g.niveau);
       const moment  = g.dag + ' ' + g.tijd;
       const bezet   = roosterCounts ? (roosterCounts[key] ?? 0) : 0;
       const vol     = roosterCounts ? bezet >= capForKey(key) : false;
@@ -6248,6 +6223,66 @@ function arrahma_form_js(): string {
         document.getElementById('error-stap3').style.display = 'none';
       });
     });
+  }
+
+  /** Omschrijving van een lesblok, bijv. "Blok 1 — 09:00 – 11:00" of alleen de tijd. */
+  function blokOmschrijving(blok) {
+    const tijd = (blok.tijd || '').replace('–', ' – ');
+    return blok.blok ? blok.blok.charAt(0).toUpperCase() + blok.blok.slice(1) + ' — ' + tijd : tijd;
+  }
+
+  /** Tekent de lesdagen-kaarten van stap 4 uit het rooster dat het bestuur beheert. */
+  function renderKinderenBlokken() {
+    const wrap = document.getElementById('kinderenBlokkenLijst');
+    if (!wrap) return;
+
+    let html = '';
+    Object.keys(KINDEREN_BLOKKEN).forEach(key => {
+      const blok = KINDEREN_BLOKKEN[key];
+      html += '<label class="msf-radio-card">'
+            +   '<input type="radio" name="rooster" value="' + key + '">'
+            +   '<div class="msf-radio-card-text">'
+            +     '<strong>' + blok.dag + '</strong>'
+            +     '<span>' + blokOmschrijving(blok) + '</span>'
+            +   '</div>'
+            + '</label>';
+    });
+    wrap.innerHTML = html;
+  }
+
+  /** Tekent de niveaukaarten van stap 3 voor de kinderen. */
+  function renderKinderenNiveaus() {
+    const wrap = document.getElementById('niveauKinderenLijst');
+    if (!wrap) return;
+
+    const niveaus = CFG.niveausKinderen || {};
+    let html = '';
+    Object.keys(niveaus).forEach(key => {
+      html += '<label class="msf-radio-card">'
+            +   '<input type="radio" name="niveau" value="' + key + '">'
+            +   '<div class="msf-radio-card-text">'
+            +     '<strong>' + niveaus[key].titel + '</strong>'
+            +     '<span>' + niveaus[key].tekst + '</span>'
+            +   '</div>'
+            + '</label>';
+    });
+    wrap.innerHTML = html;
+  }
+
+  /** <option>-regels met de lesblokken, voor de gezinsinschrijving. */
+  function blokOpties() {
+    return Object.keys(KINDEREN_BLOKKEN).map(key => {
+      const blok = KINDEREN_BLOKKEN[key];
+      return '<option value="' + key + '">' + blok.dag + ' — ' + (blok.tijd || '') + '</option>';
+    }).join('');
+  }
+
+  /** <option>-regels met de kinderniveaus, voor de gezinsinschrijving. */
+  function niveauOpties() {
+    const niveaus = CFG.niveausKinderen || {};
+    return Object.keys(niveaus).map(key =>
+      '<option value="' + key + '">' + niveaus[key].titel + '</option>'
+    ).join('');
   }
 
   // ── Prijzen (beheerd in de plugin, zie ARRAHMA_PRIJS_*) ──
@@ -6544,37 +6579,35 @@ function arrahma_form_js(): string {
     if (!isKind) renderGroepen();
   }
 
-  // ── Stap 3: niveau radio cards ──
-  document.querySelectorAll('input[name="niveau"]').forEach(radio => {
-    radio.addEventListener('change', function () {
-      document.querySelectorAll('.msf-radio-card').forEach(c => {
-        if (c.querySelector('input[name="niveau"]')) c.classList.remove('selected');
-      });
-      this.closest('.msf-radio-card').classList.add('selected');
-      document.getElementById('error-stap3').style.display = 'none';
+  // ── Keuzekaarten van stap 3 en 4 ──
+  // Gedelegeerd op document: de niveaus en lesblokken worden sinds 1.28.0 uit het configblok
+  // getekend, dus luisteraars die bij het laden aan de kaarten hangen, missen ze.
+  const FOUTMELDING_BIJ_VELD = { niveau: 'error-stap3', rooster: 'error-stap4' };
+
+  document.addEventListener('change', function (e) {
+    const radio = e.target;
+    if (!radio || radio.type !== 'radio') return;
+    const foutId = FOUTMELDING_BIJ_VELD[radio.name];
+    if (!foutId) return;
+
+    document.querySelectorAll('.msf-radio-card').forEach(c => {
+      if (c.querySelector('input[name="' + radio.name + '"]')) c.classList.remove('selected');
     });
+    const kaart = radio.closest('.msf-radio-card');
+    if (kaart) kaart.classList.add('selected');
+    const fout = document.getElementById(foutId);
+    if (fout) fout.style.display = 'none';
   });
 
-  // ── Stap 4: rooster radio cards ──
-  document.querySelectorAll('input[name="rooster"]').forEach(radio => {
-    radio.addEventListener('change', function () {
-      document.querySelectorAll('.msf-radio-card').forEach(c => {
-        if (c.querySelector('input[name="rooster"]')) c.classList.remove('selected');
-      });
-      this.closest('.msf-radio-card').classList.add('selected');
-      document.getElementById('error-stap4').style.display = 'none';
-    });
-  });
-
-  // Click on whole card selects radio
-  document.querySelectorAll('.msf-radio-card').forEach(card => {
-    card.addEventListener('click', function () {
-      const radio = this.querySelector('input[type="radio"]');
-      if (radio && !radio.disabled && !radio.checked) {
-        radio.checked = true;
-        radio.dispatchEvent(new Event('change'));
-      }
-    });
+  // Klik op de hele kaart kiest het rondje.
+  document.addEventListener('click', function (e) {
+    const kaart = e.target.closest ? e.target.closest('.msf-radio-card') : null;
+    if (!kaart) return;
+    const radio = kaart.querySelector('input[type="radio"]');
+    if (radio && !radio.disabled && !radio.checked) {
+      radio.checked = true;
+      radio.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   });
 
   // ── Contactpersoon toggle ──
@@ -6791,9 +6824,7 @@ function arrahma_form_js(): string {
             <label>Niveau <span style="color:#d32f2f">*</span></label>
             <select data-field="niveau">
               <option value="">Kies niveau</option>
-              <option value="instroom">Instroomniveau</option>
-              <option value="basis">Basisniveau</option>
-              <option value="gevorderd">Gevorderd niveau</option>
+              ${niveauOpties()}
             </select>
           </div>
         </div>
@@ -6802,11 +6833,7 @@ function arrahma_form_js(): string {
             <label>Lesdagen (voorkeur) <span style="color:#d32f2f">*</span></label>
             <select data-field="rooster">
               <option value="">Kies lesdagen</option>
-              <option value="za_zo_blok1">Zaterdag &amp; zondag — 09:00–11:00</option>
-              <option value="za_zo_blok2">Zaterdag &amp; zondag — 11:15–13:15</option>
-              <option value="za_zo_blok3">Zaterdag &amp; zondag — 13:30–15:30</option>
-              <option value="ma_wo">Maandag &amp; woensdag — 15:30–17:30</option>
-              <option value="di_do">Dinsdag &amp; donderdag — 15:30–17:30</option>
+              ${blokOpties()}
             </select>
           </div>
         </div>
@@ -7407,6 +7434,12 @@ function arrahma_form_js(): string {
   }
 
   (function initFormMode() {
+    // De kinderblokken en -niveaus komen uit het configblok en hangen niet van de fetch af.
+    // Eerst tekenen, zodat applyCategoryStatuses() en applyRoosterCounts() ze kunnen bijwerken
+    // en een mislukte fetch het formulier niet zonder keuzes achterlaat.
+    renderKinderenBlokken();
+    renderKinderenNiveaus();
+
     fetch(FORM_MODE_ENDPOINT)
       .then(res => res.ok ? res.json() : null)
       .then(data => {

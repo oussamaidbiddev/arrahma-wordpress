@@ -36,6 +36,32 @@ Gecontroleerd door de gerenderde pagina regel voor regel naast `index.html` te l
 gelijk, de opmaak verschilt alleen waar WordPress `&` als `&#038;` schrijft (zelfde weergave), en in
 de JS alleen de bovenstaande constanten.
 
+## Het rooster komt uit de plugin (1.28.0)
+
+De lesblokken voor kinderen en de drie kinderniveaus stonden tot 1.28.0 letterlijk in de opmaak van
+het formulier — en de niveautitels en -toelichtingen voor de lesgroepen nog een tweede keer als
+`NIVEAU_TITEL` / `NIVEAU_OMSCHRIJVING` in de JS. Nu komt alles uit het configblok:
+
+| config | bron in PHP | gebruikt voor |
+|---|---|---|
+| `kinderenBlokken` | `arrahma_kinderen_blokken( false )` | de lesdagenkaarten van stap 4 en de keuzelijst in de gezinsinschrijving |
+| `niveausKinderen` | `arrahma_kinderen_niveaus()` | de drie niveaukaarten van stap 3 en de niveaulijst in de gezinsinschrijving |
+| `niveaus` | `arrahma_niveau_labels()` + `arrahma_niveau_omschrijvingen()` | titel en toelichting op de lesgroepkaarten |
+
+`renderKinderenBlokken()` en `renderKinderenNiveaus()` tekenen de kaarten, naar het model van
+`renderGroepen()` en `renderEigenLessen()`. Ze draaien aan het begin van `initFormMode()`, vóór de
+fetch: de gegevens komen uit het configblok, dus een mislukte `/form-mode` laat het formulier niet
+zonder keuzes achter.
+
+**Luisteraars zijn gedelegeerd.** De keuzekaarten van stap 3 en 4 worden nu getekend, dus
+luisteraars die bij het laden aan de kaarten hingen misten ze. Eén gedelegeerde `change`- en
+`click`-handler op `document` vervangt de drie blokken die er stonden; `FOUTMELDING_BIJ_VELD`
+koppelt het radioveld aan zijn foutregel.
+
+**Gearchiveerd telt niet mee.** `arrahma_form_config()` vraagt `arrahma_kinderen_blokken( false )`
+en `arrahma_groepen( false )`, dus een gearchiveerd blok of een gearchiveerde groep bestaat voor de
+bezoeker niet — ook niet als er nog een oude status voor opgeslagen staat.
+
 ## Stappen per les (1.25.0)
 
 De stappenreeks volgt nu de keuze in stap 1 in plaats van een vaste 1–5:
