@@ -104,6 +104,42 @@ Huisstijl (`arrahma_docenten_css()`): Open Sans; Roboto Slab alleen voor datums 
 leisteen / rood, altijd samen met een icoon of letter. Lettertypen komen van de site zelf (geen Google-verzoek).
 Alles afgeschermd onder `.arr-doc`. De pagina-URL wordt vastgelegd in optie `arrahma_docenten_url`.
 
+### Vooraf afmelden (1.29.0)
+
+Een ouder meldt een kind af voor een les die nog moet komen. Dat kan nu op twee plekken, allebei
+voor docenten en bestuur (`arrahma_mag_leerling()`, zoals de rest van het portaal):
+
+- **Presentielijst**: stap met de pijl vooruit naar een komende les. De lijst verschijnt in
+  afmeldmodus — alleen *Afgemeld* werkt, de andere drie knoppen staan gestreept en uit met de reden
+  in hun `title`. De voortgangsregel toont dan "N van M afgemeld" zonder balk, want op een les die
+  nog niet geweest is valt niets "in te vullen".
+- **Leerlingpagina**, kaart *Afmeldingen*: kies een komende lesdag uit de lijst en meld af; de
+  vastgelegde afmeldingen staan eronder met *Ongedaan maken*. De lesdagen komen uit
+  `arrahma_lesdata_in_periode()`, dus vakanties en vervallen lessen staan er niet tussen. Opzet als
+  de notities: gewone POST, eigen nonce `arrahma_afmelding_<id>`, `template_redirect`, PRG.
+
+**De regel staat op één plek**: `arrahma_aanwezigheid_bezwaar( $slot, $datum, $status )` geeft `null`
+als het mag en anders de melding. Vandaag en eerder verandert er niets — alle vier de statussen
+blijven werken. Vooruit is alleen `afgemeld` toegestaan (plus leeg, om in te trekken), tot
+`ARRAHMA_AFMELD_DAGEN` (120) dagen. Aanwezig of te laat vooruit zetten is verzonnen data, en een
+toekomstige *afwezig* zou de signaallijst "vaak afwezig zonder bericht" vervuilen.
+
+**Vooraf herkennen zonder extra kolom**: `arrahma_zet_aanwezigheid()` zet `gewijzigd_op` bij elke
+schrijfactie, dus `DATE(gewijzigd_op) < lesdatum` betekent "vooraf vastgelegd". Op de lesdag zelf
+zegt de regel dan "Afgemeld — vooraf"; past iemand het die dag aan, dan vervalt de markering vanzelf.
+
+**Vier telplekken filteren nu op vandaag**, anders zouden toekomstige rijen de cijfers verstoren:
+
+| plek | waarom |
+|---|---|
+| `arrahma_eerste_lesdata()` | nam `MIN(lesdatum)` zonder bovengrens; één afmelding vooruit maakte die datum tot de start van een groep, waarna gemiste lessen uit *Nog in te vullen* en uit het maandoverzicht verdwenen |
+| `arrahma_docenten_leerling_aanwezigheid()` | telde de toekomst mee in *Afgemeld* en in "laatste 8 lessen" |
+| kalender en maandoverzicht | negeerden `$kaart` op komende dagen; nu tonen ze het aantal afmeldingen en zijn die dagen aanklikbaar |
+| `arrahma_export_aanwezigheid_csv()` | "Export alles" had geen bovengrens en zette toekomstige rijen in de CSV alsof ze geweest waren |
+
+Bewust níet aangepast: `arrahma_slot_aantal_aanwezigheid()` telt toekomstige rijen mee bij het
+verwijderen van een groep — er hángt dan immers data aan, en de melding noemt het aantal.
+
 ### Het lesrooster is data (1.26.0–1.28.0)
 
 De lesblokken voor kinderen en de lesgroepen voor broeders en zusters stonden hard in

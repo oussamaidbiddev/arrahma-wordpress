@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.28.0
+ * Version:     1.29.0
  * Author:      Vereniging Arrahma
  */
 
@@ -17,7 +17,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.28.0' );
+define( 'ARRAHMA_VERSION',     '1.29.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -4892,6 +4892,73 @@ function arrahma_aanwezigheid_op( string $slot, string $datum ): array {
     return $uit;
 }
 
+/**
+ * Ids van leerlingen die vóór deze lesdag al waren afgemeld, zodat de presentielijst dat op de dag
+ * zelf kan laten zien. Apart gehouden: arrahma_aanwezigheid_op() geeft bewust [ id => status ].
+ */
+function arrahma_vooraf_afgemeld_op( string $slot, string $datum ): array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    $rows  = $wpdb->get_results( $wpdb->prepare(
+        "SELECT inschrijving_id FROM {$table}
+         WHERE rooster = %s AND lesdatum = %s AND status = 'afgemeld' AND DATE(gewijzigd_op) < lesdatum",
+        $slot, $datum
+    ) );
+    $uit = [];
+    foreach ( $rows as $row ) $uit[] = (int) $row->inschrijving_id;
+    return $uit;
+}
+
+/**
+ * Mag deze status op deze lesdatum gezet worden? null = ja, anders de reden voor de gebruiker.
+ *
+ * Eén plek voor de regel, twee aanroepers: de AJAX van de presentielijst en het afmeldformulier op
+ * de leerlingpagina. Vooruit is "heeft zich afgemeld" de enige eerlijke uitspraak — aanwezig of te
+ * laat op een les die nog niet geweest is, is verzonnen, en een toekomstige 'afwezig' zou de
+ * signaallijst "vaak afwezig zonder bericht" vervuilen.
+ */
+function arrahma_aanwezigheid_bezwaar( string $slot, string $datum, string $status ): ?string {
+    if ( ! arrahma_geldige_datum( $datum ) || ! arrahma_is_lesdag( $slot, $datum ) ) {
+        return 'Op deze datum is geen les.';
+    }
+    if ( $status !== '' && ! isset( arrahma_aanwezig_statussen()[ $status ] ) ) {
+        return 'Onbekende status.';
+    }
+
+    // Vandaag en eerder: alles mag, net als voorheen.
+    if ( $datum <= arrahma_vandaag() ) return null;
+
+    if ( $datum > arrahma_verschuif_datum( arrahma_vandaag(), ARRAHMA_AFMELD_DAGEN ) ) {
+        return 'Je kunt tot ' . (int) ARRAHMA_AFMELD_DAGEN . ' dagen vooruit afmelden.';
+    }
+    if ( $status !== '' && $status !== 'afgemeld' ) {
+        return 'Deze les is nog niet geweest. Je kunt een leerling wel alvast afmelden.';
+    }
+    return null;
+}
+
+/**
+ * Is deze afmelding vóór de lesdag zelf vastgelegd?
+ *
+ * Af te leiden uit gewijzigd_op, dat bij elke insert én update op de kloktijd wordt gezet. De
+ * markering verdwijnt dus vanzelf zodra iemand het op de dag zelf nog aanpast. Geen extra kolom.
+ */
+function arrahma_is_vooraf_afgemeld( string $status, string $lesdatum, string $gewijzigd_op ): bool {
+    if ( $status !== 'afgemeld' || $gewijzigd_op === '' ) return false;
+    return substr( $gewijzigd_op, 0, 10 ) < $lesdatum;
+}
+
+/** Komende afmeldingen van één leerling: [ [ 'lesdatum' => Y-m-d, 'gewijzigd_op' => … ] ], oplopend. */
+function arrahma_komende_afmeldingen( int $inschrijving_id ): array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    return (array) $wpdb->get_results( $wpdb->prepare(
+        "SELECT lesdatum, status, gewijzigd_op FROM {$table}
+         WHERE inschrijving_id = %d AND lesdatum > %s ORDER BY lesdatum ASC",
+        $inschrijving_id, arrahma_vandaag()
+    ), ARRAY_A );
+}
+
 /** Zet of wist (status '') de aanwezigheid van één leerling voor één les. */
 function arrahma_zet_aanwezigheid( int $inschrijving_id, string $slot, string $datum, string $status ): bool {
     global $wpdb;
@@ -4921,14 +4988,9 @@ function arrahma_ajax_aanwezigheid(): void {
     if ( ! arrahma_mag_leerling( $rij ) ) {
         wp_send_json_error( [ 'bericht' => 'Je hebt geen toegang tot deze leerling.' ], 403 );
     }
-    if ( ! arrahma_geldige_datum( $datum ) || ! arrahma_is_lesdag( $rij->rooster, $datum ) ) {
-        wp_send_json_error( [ 'bericht' => 'Op deze datum is geen les.' ], 400 );
-    }
-    if ( $datum > arrahma_vandaag() ) {
-        wp_send_json_error( [ 'bericht' => 'Deze les is nog niet geweest.' ], 400 );
-    }
-    if ( $status !== '' && ! isset( arrahma_aanwezig_statussen()[ $status ] ) ) {
-        wp_send_json_error( [ 'bericht' => 'Onbekende status.' ], 400 );
+    $bezwaar = arrahma_aanwezigheid_bezwaar( (string) $rij->rooster, $datum, $status );
+    if ( $bezwaar !== null ) {
+        wp_send_json_error( [ 'bericht' => $bezwaar ], 400 );
     }
     if ( ! arrahma_zet_aanwezigheid( $id, $rij->rooster, $datum, $status ) ) {
         wp_send_json_error( [ 'bericht' => 'Opslaan mislukt, probeer het opnieuw.' ], 500 );
@@ -4961,6 +5023,45 @@ function arrahma_mag_notitie_wijzigen( $notitie ): bool {
  * daarna terug naar dezelfde leerling (post/redirect/get, zodat verversen niets dubbel opslaat).
  */
 add_action( 'template_redirect', 'arrahma_verwerk_notitie_post' );
+
+/**
+ * Vooraf afmelden en weer intrekken vanaf de leerlingpagina. Zelfde opzet als de notities:
+ * eigen nonce per leerling, afhandelen op template_redirect, daarna omleiden (PRG).
+ */
+add_action( 'template_redirect', 'arrahma_verwerk_afmelding_post' );
+
+function arrahma_verwerk_afmelding_post(): void {
+    if ( empty( $_POST['arrahma_afmeld_actie'] ) || ! is_user_logged_in() ) return;
+
+    $actie    = sanitize_key( wp_unslash( $_POST['arrahma_afmeld_actie'] ) );
+    $leerling = absint( $_POST['leerling'] ?? 0 );
+    $eenheid  = sanitize_key( wp_unslash( $_POST['eenheid'] ?? '' ) );
+    $datum    = sanitize_text_field( wp_unslash( $_POST['datum'] ?? '' ) );
+    $basis    = get_permalink( get_queried_object_id() ) ?: arrahma_docenten_url();
+    $terug    = add_query_arg( array_filter( [ 'leerling' => $leerling, 'eenheid' => $eenheid ] ), $basis );
+    $klaar    = function ( string $melding ) use ( $terug ) {
+        wp_safe_redirect( add_query_arg( 'melding', $melding, $terug ) . '#afmeldingen' );
+        exit;
+    };
+
+    $nonce = sanitize_text_field( wp_unslash( $_POST['_arrahma_nonce'] ?? '' ) );
+    if ( ! wp_verify_nonce( $nonce, 'arrahma_afmelding_' . $leerling ) ) $klaar( 'verlopen' );
+
+    $rij = arrahma_haal_inschrijving( $leerling );
+    if ( ! arrahma_mag_leerling( $rij ) ) $klaar( 'geen_toegang' );
+
+    $slot   = (string) $rij->rooster;
+    $status = ( $actie === 'intrekken' ) ? '' : 'afgemeld';
+
+    // Intrekken mag alleen een afmelding raken die nog niet geweest is; een ingevulde presentie
+    // van een verstreken les hoort hier niet weggegooid te kunnen worden.
+    if ( $status === '' && $datum <= arrahma_vandaag() ) $klaar( 'mislukt' );
+
+    if ( arrahma_aanwezigheid_bezwaar( $slot, $datum, $status ) !== null ) $klaar( 'mislukt' );
+    if ( ! arrahma_zet_aanwezigheid( $leerling, $slot, $datum, $status ) ) $klaar( 'mislukt' );
+
+    $klaar( $status === '' ? 'afmelding_weg' : 'afgemeld' );
+}
 
 function arrahma_verwerk_notitie_post(): void {
     if ( empty( $_POST['arrahma_notitie_actie'] ) || ! is_user_logged_in() ) return;
@@ -7470,6 +7571,7 @@ ARRAHMA_FORM_JS;
 // Ontwerp: artifact "Arrahma Docentenportaal" (zie docs/specs/docenten-aanwezigheid.md).
 // Schermen: Mijn groepen · Presentielijst · Kalender · Leerling · Maandoverzicht bestuur.
 define( 'ARRAHMA_OPEN_DAGEN', 28 );                               // zo ver terug zoekt "Nog in te vullen"
+define( 'ARRAHMA_AFMELD_DAGEN', 120 );                            // zo ver vooruit kun je afmelden
 define( 'ARRAHMA_LOGO_PAD',   '2024/02/Arrahma-Logo-300x213.png' ); // websitelogo in wp-content/uploads
 
 add_shortcode( 'arrahma_docenten', 'arrahma_docenten_shortcode' );
@@ -7693,6 +7795,8 @@ function arrahma_docenten_melding(): void {
         'gewijzigd'    => [ true,  'Notitie aangepast.' ],
         'verwijderd'   => [ true,  'Notitie verwijderd.' ],
         'leeg'         => [ false, 'Een notitie kan niet leeg zijn.' ],
+        'afgemeld'       => [ true,  'Afmelding vastgelegd. De docent ziet hem op de lesdag al ingevuld staan.' ],
+        'afmelding_weg'  => [ true,  'Afmelding ingetrokken.' ],
         'verlopen'     => [ false, 'De pagina was verlopen. Probeer het opnieuw.' ],
         'geen_toegang' => [ false, 'Je hebt hier geen toegang toe.' ],
         'mislukt'      => [ false, 'Opslaan is mislukt. Probeer het opnieuw.' ],
@@ -7772,7 +7876,14 @@ function arrahma_eerste_lesdata(): array {
     global $wpdb;
     $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
     $cache = [];
-    foreach ( $wpdb->get_results( "SELECT rooster, MIN(lesdatum) AS eerste FROM {$table} GROUP BY rooster" ) as $r ) {
+    // Alleen verstreken lessen tellen mee. Een vooruit vastgelegde afmelding mag niet de "start"
+    // van een groep worden: dan zou elke gemiste les ervóór uit "Nog in te vullen" en uit het
+    // maandoverzicht verdwijnen.
+    $rows = $wpdb->get_results( $wpdb->prepare(
+        "SELECT rooster, MIN(lesdatum) AS eerste FROM {$table} WHERE lesdatum <= %s GROUP BY rooster",
+        arrahma_vandaag()
+    ) );
+    foreach ( $rows as $r ) {
         $cache[ $r->rooster ] = $r->eerste;
     }
     return $cache;
@@ -8053,11 +8164,15 @@ function arrahma_docenten_presentie( string $basis, string $sleutel ): void {
     $volgende = arrahma_zoek_les( $slot, $datum, 1 );
     $link     = function ( string $d ) use ( $basis, $sleutel ) { return arrahma_docenten_link( $basis, [ 'eenheid' => $sleutel, 'datum' => $d ] ); };
 
+    // Vooruit stappen mag tot de afmeldhorizon: op een komende les kun je leerlingen alvast afmelden.
+    $vooruit  = ( $datum > $vandaag );
+    $horizon  = arrahma_verschuif_datum( $vandaag, ARRAHMA_AFMELD_DAGEN );
+
     $nav = '<div class="arr-datumnav">'
         . ( $vorige ? '<a class="arr-rond" href="' . esc_url( $link( $vorige ) ) . '" aria-label="Vorige les: ' . esc_attr( arrahma_datum_lang( $vorige ) ) . '">' . arrahma_icoon( 'links', 20 ) . '</a>' : '<span class="arr-rond is-uit" aria-hidden="true">' . arrahma_icoon( 'links', 20 ) . '</span>' )
         . '<div class="arr-datum"><strong>' . esc_html( arrahma_datum_titel( $datum ) ) . '</strong><small>' . esc_html( substr( $datum, 0, 4 ) )
         . ( $datum === $vandaag ? ' <span class="arr-pill">Vandaag</span>' : '' ) . '</small></div>'
-        . ( $volgende && $volgende <= $vandaag ? '<a class="arr-rond" href="' . esc_url( $link( $volgende ) ) . '" aria-label="Volgende les: ' . esc_attr( arrahma_datum_lang( $volgende ) ) . '">' . arrahma_icoon( 'rechts', 20 ) . '</a>' : '<span class="arr-rond is-uit" aria-hidden="true">' . arrahma_icoon( 'rechts', 20 ) . '</span>' )
+        . ( $volgende && $volgende <= $horizon ? '<a class="arr-rond" href="' . esc_url( $link( $volgende ) ) . '" aria-label="Volgende les: ' . esc_attr( arrahma_datum_lang( $volgende ) ) . '">' . arrahma_icoon( 'rechts', 20 ) . '</a>' : '<span class="arr-rond is-uit" aria-hidden="true">' . arrahma_icoon( 'rechts', 20 ) . '</span>' )
         . '</div>';
 
     arrahma_docenten_kop( [
@@ -8080,8 +8195,9 @@ function arrahma_docenten_presentie( string $basis, string $sleutel ): void {
         );
         return;
     }
-    if ( $datum > $vandaag ) {
-        arrahma_docenten_leeg( 'klok', 'Nog niet begonnen', arrahma_datum_titel( $datum ) . ' is nog niet geweest. Presentie opnemen kan vanaf de dag zelf.',
+    if ( $datum > $horizon ) {
+        arrahma_docenten_leeg( 'klok', 'Te ver vooruit', arrahma_datum_titel( $datum ) . ' ligt verder dan '
+            . (int) ARRAHMA_AFMELD_DAGEN . ' dagen vooruit. Zo ver kun je nog niet afmelden.',
             $link( arrahma_standaard_lesdatum( $slot ) ), 'Naar de laatste les' );
         return;
     }
@@ -8095,14 +8211,23 @@ function arrahma_docenten_presentie( string $basis, string $sleutel ): void {
     arrahma_docenten_melding();
     $gezet     = arrahma_aanwezigheid_op( $slot, $datum );
     $statussen = arrahma_aanwezig_statussen();
+    // Op de lesdag zelf laten zien wie zich van tevoren had afgemeld; vooruit is dat vanzelfsprekend.
+    $vooraf    = $vooruit ? [] : arrahma_vooraf_afgemeld_op( $slot, $datum );
+
+    if ( $vooruit ) {
+        echo '<div class="arr-melding arr-vooruit" role="status">Deze les is nog niet geweest. Je kunt leerlingen alvast '
+            . '<strong>afmelden</strong>; de rest vul je op de lesdag zelf in.</div>';
+    }
 
     echo '<div class="arr-voortgang"><div class="arr-voortgang-rij"><span id="arr-teller"></span><span id="arr-open" class="arr-muted"></span></div>'
-        . '<div class="arr-balk"><i id="arr-balk"></i></div><div class="arr-telling" id="arr-telling"></div></div>';
+        . ( $vooruit ? '' : '<div class="arr-balk"><i id="arr-balk"></i></div>' )
+        . '<div class="arr-telling" id="arr-telling"></div></div>';
     echo '<div class="arr-kies-balk"><label class="arr-kies-alles"><input type="checkbox" id="arr-alles"> Alles selecteren</label>'
         . '<span class="arr-sub" id="arr-kies-tel"></span></div>';
     echo '<div class="arr-st-legenda" aria-hidden="true"><span></span><span>Leerling</span><span>Aanw.</span><span>Laat</span><span>Afgem.</span><span>Afw.</span></div>';
     echo '<div id="arr-presentie" class="arr-presentie" data-ajax="' . esc_url( admin_url( 'admin-ajax.php' ) ) . '" data-nonce="'
-        . esc_attr( wp_create_nonce( 'arrahma_aanwezigheid' ) ) . '" data-datum="' . esc_attr( $datum ) . '">';
+        . esc_attr( wp_create_nonce( 'arrahma_aanwezigheid' ) ) . '" data-datum="' . esc_attr( $datum ) . '"'
+        . ( $vooruit ? ' data-vooruit="1"' : '' ) . '>';
 
     foreach ( $secties as $sectie ) {
         if ( $sectie['titel'] !== '' ) echo '<h3 class="arr-sectie">' . esc_html( $sectie['titel'] ) . '</h3>';
@@ -8111,13 +8236,18 @@ function arrahma_docenten_presentie( string $basis, string $sleutel ): void {
             $naam   = trim( $rij->voornaam . ' ' . $rij->achternaam );
             $huidig = $gezet[ (int) $rij->id ] ?? '';
             $detail = arrahma_docenten_link( $basis, [ 'leerling' => (int) $rij->id, 'eenheid' => $sleutel ] );
-            echo '<div class="arr-rij" data-id="' . (int) $rij->id . '" data-status="' . esc_attr( $huidig ) . '">'
+            echo '<div class="arr-rij" data-id="' . (int) $rij->id . '" data-status="' . esc_attr( $huidig ) . '"'
+                . ( in_array( (int) $rij->id, $vooraf, true ) ? ' data-vooraf="1"' : '' ) . '>'
                 . '<label class="arr-kies"><input type="checkbox" class="arr-kies-box" aria-label="Selecteer ' . esc_attr( $naam ) . '"></label>'
                 . '<div class="arr-naam"><a href="' . esc_url( $detail ) . '">' . esc_html( $naam ) . '</a><small></small></div>'
                 . '<div class="arr-st" role="group" aria-label="Aanwezigheid ' . esc_attr( $naam ) . '">';
             foreach ( $statussen as $waarde => $label ) {
+                // Vooruit is alleen afmelden eerlijk; de rest staat uit met de reden erbij.
+                $uit = $vooruit && $waarde !== 'afgemeld';
                 echo '<button type="button" data-s="' . esc_attr( $waarde ) . '" aria-label="' . esc_attr( $label ) . '" aria-pressed="'
-                    . ( $huidig === $waarde ? 'true' : 'false' ) . '">' . arrahma_icoon( $waarde, 18 ) . '<span class="arr-st-tekst">' . esc_html( $label ) . '</span></button>';
+                    . ( $huidig === $waarde ? 'true' : 'false' ) . '"'
+                    . ( $uit ? ' disabled title="Deze les is nog niet geweest — alleen afmelden kan vooruit"' : '' ) . '>'
+                    . arrahma_icoon( $waarde, 18 ) . '<span class="arr-st-tekst">' . esc_html( $label ) . '</span></button>';
             }
             echo '</div></div>';
         }
@@ -8128,6 +8258,7 @@ function arrahma_docenten_presentie( string $basis, string $sleutel ): void {
         . '<div class="arr-bulk-kop"><strong id="arr-bulk-tel">0 geselecteerd</strong>'
         . '<button type="button" class="arr-bulk-wis" id="arr-bulk-wis">Selectie wissen</button></div><div class="arr-bulk-knoppen">';
     foreach ( $statussen as $waarde => $label ) {
+        if ( $vooruit && $waarde !== 'afgemeld' ) continue;   // zie de knoppen per regel hierboven
         echo '<button type="button" class="arr-bulk-knop" data-s="' . esc_attr( $waarde ) . '">' . arrahma_icoon( $waarde, 16 ) . esc_html( $label ) . '</button>';
     }
     echo '<button type="button" class="arr-bulk-knop is-leeg" data-s="">Leegmaken</button></div></div></div>';
@@ -8143,6 +8274,7 @@ function arrahma_docenten_presentie_js(): void {
       if (!root) return;
       var LABEL = <?= $labels ?>, ORDE = Object.keys(LABEL);
       var url = root.getAttribute('data-ajax'), nonce = root.getAttribute('data-nonce'), datum = root.getAttribute('data-datum');
+      var vooruit = root.getAttribute('data-vooruit') === '1';   // komende les: alleen afmelden
       var rijen = Array.prototype.slice.call(root.querySelectorAll('.arr-rij'));
       var bezig = 0, mislukt = 0;
 
@@ -8150,14 +8282,24 @@ function arrahma_docenten_presentie_js(): void {
       function label(rij, fout) {
         var s = rij.getAttribute('data-status'), sm = rij.querySelector('small');
         sm.className = fout ? 'is-fout' : (s ? 't-' + s : 'is-leeg');
-        sm.textContent = fout || (s ? LABEL[s] : 'Nog niet ingevuld');
+        // Was de afmelding vóór de lesdag vastgelegd, dan zegt de regel dat erbij — tot iemand
+        // de status vandaag aanpast, want dan klopt "vooraf" niet meer.
+        var vooraf = rij.getAttribute('data-vooraf') === '1' && s === 'afgemeld';
+        sm.textContent = fout || (s ? (vooraf ? LABEL[s] + ' — vooraf' : LABEL[s]) : 'Nog niet ingevuld');
       }
       function tel() {
         var n = 0, per = {};
         rijen.forEach(function (r) { var s = r.getAttribute('data-status'); if (s) { n++; per[s] = (per[s] || 0) + 1; } });
-        document.getElementById('arr-teller').innerHTML = '<b>' + n + '</b> van <b>' + rijen.length + '</b> ingevuld';
-        document.getElementById('arr-open').textContent = rijen.length - n ? (rijen.length - n) + ' open' : 'compleet';
-        document.getElementById('arr-balk').style.width = Math.round(n / Math.max(rijen.length, 1) * 100) + '%';
+        if (vooruit) {
+          // Een komende les kent geen "ingevuld": er valt niets op te nemen, alleen af te melden.
+          var afg = per.afgemeld || 0;
+          document.getElementById('arr-teller').innerHTML = '<b>' + afg + '</b> van <b>' + rijen.length + '</b> afgemeld';
+          document.getElementById('arr-open').textContent = '';
+        } else {
+          document.getElementById('arr-teller').innerHTML = '<b>' + n + '</b> van <b>' + rijen.length + '</b> ingevuld';
+          document.getElementById('arr-open').textContent = rijen.length - n ? (rijen.length - n) + ' open' : 'compleet';
+          document.getElementById('arr-balk').style.width = Math.round(n / Math.max(rijen.length, 1) * 100) + '%';
+        }
         document.getElementById('arr-telling').innerHTML = ORDE.filter(function (s) { return per[s]; }).map(function (s) {
           return '<span class="arr-chip c-' + s + '">' + icoon(s) + per[s] + ' ' + LABEL[s].toLowerCase() + '</span>';
         }).join('');
@@ -8178,6 +8320,8 @@ function arrahma_docenten_presentie_js(): void {
 
       function opslaan(rij, status) {
         var vorige = rij.getAttribute('data-status') || '';
+        // Wie de status nu aanpast, maakt er een beslissing van vandaag van: "vooraf" vervalt.
+        rij.removeAttribute('data-vooraf');
         if (rij.classList.contains('is-fout')) { rij.classList.remove('is-fout'); mislukt = Math.max(0, mislukt - 1); }
         toon(rij, status);
         rij.classList.add('is-bezig'); bezig++; melding();
@@ -9489,7 +9633,17 @@ function arrahma_docenten_kalender( string $basis, string $sleutel ): void {
         $num   = '<span class="arr-num">' . $dag . '</span>';
 
         if ( $soort['soort'] === 'les' && $datum > $vandaag ) {
-            echo '<div class="' . $cls . ' is-toekomst' . ( $soort['extra'] ? ' is-extra' : '' ) . '" title="Nog niet geweest">' . $num . arrahma_glyph( 'toekomst' ) . '</div>';
+            // Komende les: er valt niets in te vullen, maar vooruit vastgelegde afmeldingen moeten
+            // hier wél te zien zijn — anders is dat precies op de plek onzichtbaar waar je kijkt.
+            $afg  = 0;
+            foreach ( $kaart[ $datum ] ?? [] as $lid => $st ) {
+                if ( $st === 'afgemeld' && in_array( (int) $lid, $ids, true ) ) $afg++;
+            }
+            $mini = $afg ? '<span class="arr-mini">' . $afg . ' afgem.</span>' : '';
+            $url  = arrahma_docenten_link( $basis, [ 'eenheid' => $sleutel, 'datum' => $datum ] );
+            echo '<a class="' . $cls . ' is-toekomst' . ( $soort['extra'] ? ' is-extra' : '' ) . '" href="' . esc_url( $url ) . '" aria-label="'
+                . esc_attr( arrahma_datum_lang( $datum ) . ': nog niet geweest' . ( $afg ? ', ' . $afg . ' afgemeld' : '' ) ) . '">'
+                . $num . arrahma_glyph( 'toekomst' ) . $mini . '</a>';
         } elseif ( $soort['soort'] === 'les' ) {
             $v    = arrahma_voltooiing( $ids, $kaart[ $datum ] ?? [] );
             $mini = ( $v['afwezig'] ? '<span class="arr-mini is-rood">' . (int) $v['afwezig'] . ' afw</span>' : '' )
@@ -9593,6 +9747,7 @@ function arrahma_docenten_leerling( string $basis, int $id, string $sleutel ): v
 
     echo '<div class="arr-inhoud arr-leerling-raster">';
     arrahma_docenten_leerling_aanwezigheid( $rij );
+    arrahma_docenten_leerling_afmeldingen( $rij, $sleutel );
     arrahma_docenten_leerling_notities( $rij, $sleutel );
 
     $gegevens = [];
@@ -9631,9 +9786,11 @@ function arrahma_docenten_leerling( string $basis, int $id, string $sleutel ): v
 function arrahma_docenten_leerling_aanwezigheid( $rij ): void {
     global $wpdb;
     $table = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    // Alleen verstreken lessen tellen als geschiedenis. Een vooruit vastgelegde afmelding hoort
+    // niet in de tellingen of in "laatste 8 lessen" — die staat bij Afmeldingen hieronder.
     $rows  = $wpdb->get_results( $wpdb->prepare(
-        "SELECT lesdatum, status FROM {$table} WHERE inschrijving_id = %d ORDER BY lesdatum DESC",
-        (int) $rij->id
+        "SELECT lesdatum, status FROM {$table} WHERE inschrijving_id = %d AND lesdatum <= %s ORDER BY lesdatum DESC",
+        (int) $rij->id, arrahma_vandaag()
     ) );
     $labels  = arrahma_aanwezig_statussen();
     $letters = arrahma_aanwezig_letters();
@@ -9668,6 +9825,75 @@ function arrahma_docenten_leerling_aanwezigheid( $rij ): void {
             . arrahma_icoon( $row->status, 13 ) . esc_html( $labels[ $row->status ] ?? $row->status ) . '</span></li>';
     }
     echo '</ul></details></section>';
+}
+
+/**
+ * Kaart "Afmeldingen": een leerling vooruit afmelden voor een komende les, en zien wat er al ligt.
+ *
+ * Opzet als de notities: gewone POST met een eigen nonce per leerling, afgehandeld op
+ * template_redirect met een omleiding erna. Geen AJAX — dit is geen tikwerk in een lijst.
+ */
+function arrahma_docenten_leerling_afmeldingen( $rij, string $sleutel ): void {
+    $id   = (int) $rij->id;
+    $slot = (string) $rij->rooster;
+
+    echo '<section class="arr-kaart arr-kaart-afmeld" id="afmeldingen"><h3 class="arr-kaart-kop">Afmeldingen</h3>';
+
+    if ( $slot === '' || ! isset( arrahma_roster_labels()[ $slot ] ) ) {
+        echo '<p class="arr-sub">Deze leerling zit nog niet in een groep, dus er zijn geen lesdagen om voor af te melden.</p></section>';
+        return;
+    }
+
+    $komend = arrahma_komende_afmeldingen( $id );
+    $bezet  = [];
+    foreach ( $komend as $r ) $bezet[ $r['lesdatum'] ] = $r['status'];
+
+    // Lesdagen tot de horizon; vakanties en vervallen lessen vallen er in arrahma_lesdata_in_periode al uit.
+    $vanaf  = arrahma_verschuif_datum( arrahma_vandaag(), 1 );
+    $tot    = arrahma_verschuif_datum( arrahma_vandaag(), ARRAHMA_AFMELD_DAGEN );
+    $dagen  = array_values( array_diff( arrahma_lesdata_in_periode( $slot, $vanaf, $tot ), array_keys( $bezet ) ) );
+
+    if ( $dagen ) {
+        echo '<form method="post" class="arr-afmeld-form">'
+            . '<input type="hidden" name="arrahma_afmeld_actie" value="afmelden">'
+            . '<input type="hidden" name="leerling" value="' . $id . '">'
+            . '<input type="hidden" name="eenheid" value="' . esc_attr( $sleutel ) . '">'
+            . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_afmelding_' . $id ) ) . '">'
+            . '<label class="arr-sr" for="arr-afmeld-datum">Lesdag om voor af te melden</label>'
+            . '<select id="arr-afmeld-datum" name="datum" required>';
+        foreach ( array_slice( $dagen, 0, 40 ) as $d ) {
+            echo '<option value="' . esc_attr( $d ) . '">' . esc_html( arrahma_datum_titel( $d ) ) . '</option>';
+        }
+        echo '</select>'
+            . '<div class="arr-notitie-voet"><span class="arr-sub">De docent ziet de afmelding op de dag zelf al ingevuld staan</span>'
+            . '<button type="submit" class="arr-knop arr-knop-goud arr-knop-klein">Afmelden</button></div></form>';
+    } else {
+        echo '<p class="arr-sub">Geen komende lesdagen om voor af te melden.</p>';
+    }
+
+    if ( ! $komend ) {
+        echo '<p class="arr-sub">Nog geen afmeldingen voor komende lessen.</p></section>';
+        return;
+    }
+
+    echo '<ul class="arr-historie arr-afmeld-lijst">';
+    foreach ( $komend as $r ) {
+        $is_afmelding = ( $r['status'] === 'afgemeld' );
+        echo '<li><span>' . esc_html( arrahma_datum_titel( $r['lesdatum'] ) ) . '</span>'
+            . '<span class="arr-chip c-' . esc_attr( $r['status'] ) . '">' . arrahma_icoon( $r['status'], 13 )
+            . esc_html( arrahma_aanwezig_statussen()[ $r['status'] ] ?? $r['status'] ) . '</span>';
+        if ( $is_afmelding ) {
+            echo '<form method="post" class="arr-afmeld-weg">'
+                . '<input type="hidden" name="arrahma_afmeld_actie" value="intrekken">'
+                . '<input type="hidden" name="leerling" value="' . $id . '">'
+                . '<input type="hidden" name="eenheid" value="' . esc_attr( $sleutel ) . '">'
+                . '<input type="hidden" name="datum" value="' . esc_attr( $r['lesdatum'] ) . '">'
+                . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_afmelding_' . $id ) ) . '">'
+                . '<button type="submit" class="arr-knop-link">Ongedaan maken</button></form>';
+        }
+        echo '</li>';
+    }
+    echo '</ul></section>';
 }
 
 function arrahma_docenten_leerling_notities( $rij, string $sleutel ): void {
@@ -9770,7 +9996,16 @@ function arrahma_docenten_bestuur( string $basis ): void {
             $cls   = ( $soort['vakantie'] !== '' ? 'is-vak' : '' ) . ( $d === $vandaag ? ' is-vandaag' : '' );
             $inh   = '';
             if ( $soort['soort'] === 'les' && $d > $vandaag ) {
-                $inh = '<span title="' . esc_attr( arrahma_datum_lang( $d ) . ': nog niet geweest' ) . '">' . arrahma_glyph( 'toekomst' ) . '</span>';
+                // Telt niet mee in de cijfers hieronder, maar vooruit afgemelde leerlingen zijn hier
+                // wel te zien — en de dag is aanklikbaar om er alvast af te melden.
+                $afg = 0;
+                foreach ( $kaart[ $eenheid['slot'] ][ $d ] ?? [] as $lid => $st ) {
+                    if ( $st === 'afgemeld' && in_array( (int) $lid, $ids, true ) ) $afg++;
+                }
+                $url = arrahma_docenten_link( $basis, [ 'eenheid' => $sleutel, 'datum' => $d ] );
+                $inh = '<a href="' . esc_url( $url ) . '" aria-label="' . esc_attr( $w['titel'] . ', ' . arrahma_datum_lang( $d ) . ': nog niet geweest'
+                    . ( $afg ? ', ' . $afg . ' afgemeld' : '' ) ) . '">' . arrahma_glyph( 'toekomst' )
+                    . ( $afg ? '<span class="arr-mini">' . $afg . '</span>' : '' ) . '</a>';
             } elseif ( $soort['soort'] === 'les' ) {
                 $v = arrahma_voltooiing( $ids, $kaart[ $eenheid['slot'] ][ $d ] ?? [] );
                 // Tellen pas vanaf de eerste ingevulde les van dit blok (daarvoor was de groep nog niet begonnen).
@@ -10010,6 +10245,9 @@ function arrahma_docenten_css(): string {
 .arr-doc .arr-st-tekst{display:none}
 .arr-doc .arr-st button{appearance:none;-webkit-appearance:none;margin:0;padding:0;box-shadow:none;width:44px;height:44px;border-radius:50px;display:inline-flex;align-items:center;justify-content:center;gap:6px;font:600 .82rem var(--sans);border:1.5px solid var(--lijn);color:#8a969b;background:#fff;cursor:pointer;transition:background-color .15s,color .15s,border-color .15s}
 .arr-doc .arr-st button:hover{border-color:var(--leisteen);color:var(--leisteen);background:#fff}
+/* Op een komende les kun je alleen afmelden; die knoppen moeten dicht ogen vóór je ze aantikt. */
+.arr-doc .arr-st button:disabled{opacity:.4;cursor:not-allowed;border-style:dashed;background:#f7f8f9}
+.arr-doc .arr-st button:disabled:hover{border-color:var(--lijn);color:#8a969b;background:#f7f8f9}
 .arr-doc .arr-st button[aria-pressed=true][data-s=aanwezig]{background:var(--groen);border-color:var(--groen);color:#fff}
 .arr-doc .arr-st button[aria-pressed=true][data-s=te_laat]{background:var(--goud);border-color:var(--goud);color:var(--inkt)}
 .arr-doc .arr-st button[aria-pressed=true][data-s=afgemeld]{background:var(--leisteen);border-color:var(--leisteen);color:#fff}
@@ -10209,6 +10447,15 @@ body.arr-spot-open{overflow:hidden}
 .arr-doc .arr-strip i{flex:1;height:30px;border-radius:8px;display:grid;place-items:center;font-style:normal;font-size:.72rem;font-weight:800}
 .arr-doc .arr-strip-data{display:flex;justify-content:space-between;font-size:.66rem;color:var(--muted);margin-top:-4px}
 .arr-doc .arr-details summary{cursor:pointer;color:var(--leisteen);font-weight:600;font-size:.86rem}
+/* Vooraf afmelden: banner op een komende les, en de afmeldkaart op de leerlingpagina. */
+.arr-doc .arr-melding.arr-vooruit{background:#eef4f6;border-color:#cfe0e6}
+.arr-doc .arr-afmeld-form{display:flex;flex-direction:column;gap:8px;margin-top:4px}
+.arr-doc .arr-afmeld-form select{width:100%;padding:10px 12px;border:1px solid var(--lijn);border-radius:12px;font:inherit;background:#fff}
+.arr-doc .arr-afmeld-lijst li{flex-wrap:wrap}
+.arr-doc .arr-afmeld-weg{margin-left:auto}
+.arr-doc .arr-knop-link{background:none;border:0;padding:0;font:inherit;color:var(--muted);text-decoration:underline;cursor:pointer}
+.arr-doc .arr-knop-link:hover{color:var(--rood)}
+.arr-doc .arr-dag.is-toekomst .arr-mini{background:#eef4f6;color:#4a6670}
 .arr-doc .arr-historie{list-style:none;margin:8px 0 0;padding:0}
 .arr-doc .arr-historie li{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;border-top:1px solid var(--lijn);font-size:.86rem}
 .arr-doc .arr-notitie-form{display:grid;gap:8px;margin:0}
@@ -11624,7 +11871,13 @@ function arrahma_export_aanwezigheid_csv( string $van, string $tot, array $slots
     $a     = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
     $i     = $wpdb->prefix . ARRAHMA_TABLE;
     $delen = [];
-    if ( $van !== '' ) $delen[] = $wpdb->prepare( 'a.lesdatum BETWEEN %s AND %s', $van, $tot );
+    if ( $van !== '' ) {
+        $delen[] = $wpdb->prepare( 'a.lesdatum BETWEEN %s AND %s', $van, $tot );
+    } else {
+        // "Export alles" had geen bovengrens. Sinds je vooruit kunt afmelden zouden die rijen in de
+        // CSV staan alsof de les al geweest is; de export uit het portaal stopt al bij vandaag.
+        $delen[] = $wpdb->prepare( 'a.lesdatum <= %s', arrahma_vandaag() );
+    }
     if ( $slots ) {
         $in      = implode( ',', array_fill( 0, count( $slots ), '%s' ) );
         $delen[] = $wpdb->prepare( "a.rooster IN ({$in})", $slots );
