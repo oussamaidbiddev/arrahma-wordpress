@@ -2,13 +2,17 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.29.0
+ * Version:     1.30.0
  * Author:      Vereniging Arrahma
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
 
 define( 'ARRAHMA_TABLE',       'arrahma_inschrijvingen' );
+
+// Welke lessen een leerling volgt: één rij per (leerling, rooster). De leerlingrij zegt wie
+// iemand is, deze tabel wat iemand volgt — zodat één persoon meerdere lessen kan hebben.
+define( 'ARRAHMA_DEELNAME_TABLE', 'arrahma_deelnames' );
 
 // Verzendlog: wie welke e-mail wanneer kreeg. Maakt hervatten na een onderbroken verzending
 // mogelijk en voorkomt dubbele e-mails.
@@ -17,7 +21,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.29.0' );
+define( 'ARRAHMA_VERSION',     '1.30.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -144,14 +148,56 @@ function arrahma_create_table() {
         KEY inschrijving (inschrijving_id)
     ) {$charset};";
 
+    // Welke lessen een leerling volgt. De leerlingrij blijft "wie iemand is"; hier staat "wat
+    // iemand volgt", zodat dezelfde persoon meerdere lessen kan hebben zonder dubbel te staan.
+    $deelname_table = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $deelname_sql   = "CREATE TABLE {$deelname_table} (
+        id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        inschrijving_id    BIGINT UNSIGNED NOT NULL,
+        rooster            VARCHAR(40)  NOT NULL,
+        niveau             VARCHAR(50)  NOT NULL DEFAULT '',
+        klas               VARCHAR(20)  NOT NULL DEFAULT '',
+        inschrijving_voor  VARCHAR(30)  NOT NULL DEFAULT '',
+        status             VARCHAR(20)  NOT NULL DEFAULT 'nieuw',
+        groep_id           VARCHAR(36)  NULL,
+        datum_inschrijving DATETIME     NOT NULL,
+        PRIMARY KEY  (id),
+        UNIQUE KEY uniek (inschrijving_id,rooster),
+        KEY les (rooster,status)
+    ) {$charset};";
+
     require_once ABSPATH . 'wp-admin/includes/upgrade.php';
     dbDelta( $sql );
     dbDelta( $log_sql );
     dbDelta( $aanwezig_sql );
     dbDelta( $notitie_sql );
+    dbDelta( $deelname_sql );
+    arrahma_vul_deelnames_aan();
     arrahma_registreer_docent_rol();
 
     update_option( 'arrahma_db_version', ARRAHMA_VERSION );
+}
+
+/**
+ * Geeft elke bestaande inschrijving met een rooster één deelname, als die er nog niet is.
+ *
+ * Draait bij elke versiewissel mee via de plugins_loaded-haak hieronder, en is daarom bewust
+ * idempotent: INSERT IGNORE op de unieke sleutel (inschrijving_id, rooster). De lesvelden op de
+ * leerlingrij blijven staan en worden hierna niet meer gelezen — dat is het vangnet voor wie de
+ * vorige pluginversie terugzet.
+ */
+function arrahma_vul_deelnames_aan(): void {
+    global $wpdb;
+    $leerlingen = $wpdb->prefix . ARRAHMA_TABLE;
+    $deelnames  = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+
+    $wpdb->query(
+        "INSERT IGNORE INTO {$deelnames}
+            (inschrijving_id, rooster, niveau, klas, inschrijving_voor, status, groep_id, datum_inschrijving)
+         SELECT id, rooster, niveau, klas, inschrijving_voor, status, groep_id, datum_inschrijving
+         FROM {$leerlingen}
+         WHERE rooster != ''"
+    );
 }
 
 // Run table update on every plugin load (catches upgrades from v1.0.0)
@@ -744,7 +790,11 @@ function arrahma_get_rooster_counts() {
     // openbaar antwoord thuis.
     $counts = array_fill_keys( array_keys( array_diff_key( arrahma_roster_labels(), arrahma_eigen_lessen() ) ), 0 );
 
-    $rows = $wpdb->get_results( "SELECT rooster, COUNT(*) as cnt FROM {$table} WHERE rooster != '' AND status != 'uitgeschreven' GROUP BY rooster" );
+    $deelnames = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $rows = $wpdb->get_results(
+        "SELECT d.rooster, COUNT(*) as cnt FROM {$deelnames} d INNER JOIN {$table} l ON l.id = d.inschrijving_id
+         WHERE d.rooster != '' AND " . arrahma_actief_sql( 'd.status' ) . " GROUP BY d.rooster"
+    );
     foreach ( $rows as $row ) {
         if ( isset( $counts[ $row->rooster ] ) ) {
             $counts[ $row->rooster ] = (int) $row->cnt;
@@ -858,9 +908,7 @@ function arrahma_handle_submission( WP_REST_Request $request ) {
     }
 
     if ( $insert['rooster'] !== '' ) {
-        $huidig = (int) $wpdb->get_var( $wpdb->prepare(
-            "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $insert['rooster']
-        ) );
+        $huidig = arrahma_rooster_count( $insert['rooster'] );
         if ( $huidig >= arrahma_cap_for( $insert['rooster'] ) ) {
             return new WP_Error( 'rooster_full', 'Dit lesdagen-tijdslot is helaas net vol geraakt. Kies een ander tijdslot.', [
                 'status'  => 409,
@@ -876,6 +924,7 @@ function arrahma_handle_submission( WP_REST_Request $request ) {
     }
 
     $new_id = $wpdb->insert_id;
+    arrahma_deelname_aanmaken( $new_id, $insert );
     arrahma_send_notification( $insert, $new_id );
     arrahma_send_confirmation_email( $insert['email'], [ $insert ] );
 
@@ -942,9 +991,7 @@ function arrahma_handle_bulk_submission( array $data ) {
             ] );
         }
 
-        $huidig = (int) $wpdb->get_var( $wpdb->prepare(
-            "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $rooster_waarde
-        ) );
+        $huidig = arrahma_rooster_count( (string) $rooster_waarde );
         if ( $huidig + $aantal_gevraagd > arrahma_cap_for( $rooster_waarde ) ) {
             return new WP_Error( 'rooster_full', 'Eén of meer gekozen lesdagen-tijdsloten zijn helaas net vol geraakt. Kies een ander tijdslot.', [
                 'status'  => 409,
@@ -991,6 +1038,7 @@ function arrahma_handle_bulk_submission( array $data ) {
         ];
 
         if ( $wpdb->insert( $table, $row, $formats ) !== false ) {
+            arrahma_deelname_aanmaken( (int) $wpdb->insert_id, $row );
             $inserted[] = $row;
         }
     }
@@ -2693,6 +2741,7 @@ add_action( 'admin_init', function () {
             // Aanwezigheid en notities horen bij de persoon: bij verwijderen gaan ze mee.
             $wpdb->delete( $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE, [ 'inschrijving_id' => $id ], [ '%d' ] );
             $wpdb->delete( $wpdb->prefix . ARRAHMA_NOTITIE_TABLE, [ 'inschrijving_id' => $id ], [ '%d' ] );
+            $wpdb->delete( $wpdb->prefix . ARRAHMA_DEELNAME_TABLE, [ 'inschrijving_id' => $id ], [ '%d' ] );
             wp_redirect( admin_url( 'admin.php?page=arrahma-inschrijvingen&arrahma_deleted=1' ) );
             exit;
         }
@@ -2808,9 +2857,14 @@ function arrahma_editable_fields(): array {
 function arrahma_rooster_count( string $rooster, int $exclude_id = 0 ): int {
     global $wpdb;
     if ( $rooster === '' ) return 0;
-    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    $d = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $l = $wpdb->prefix . ARRAHMA_TABLE;
+    // Deelnames tellen, niet leerlingen: wie twee lessen volgt bezet in beide een plaats. De join
+    // op de leerlingtabel houdt een deelname zonder leerling buiten de telling, zodat de aantallen
+    // niet uiteenlopen met de lijsten (die ook alleen bestaande leerlingen tonen).
     return (int) $wpdb->get_var( $wpdb->prepare(
-        "SELECT COUNT(*) FROM {$table} WHERE rooster = %s AND id != %d AND status != 'uitgeschreven'",
+        "SELECT COUNT(*) FROM {$d} d INNER JOIN {$l} l ON l.id = d.inschrijving_id
+         WHERE d.rooster = %s AND d.inschrijving_id != %d AND " . arrahma_actief_sql( 'd.status' ),
         $rooster,
         $exclude_id
     ) );
@@ -2905,13 +2959,12 @@ function arrahma_sla_inschrijving_op( int $id, array $values, array $velden ): a
     $formats  = [];
     $leeg     = arrahma_blank_entry_values();
 
-    // Verhuist de leerling naar een ander blok, dan hoort hij niet meer bij zijn oude klas.
-    if ( ! $nieuw && $heeft( 'rooster' ) ) {
-        $oud = (string) $wpdb->get_var( $wpdb->prepare( "SELECT rooster FROM {$table} WHERE id = %d", $id ) );
-        if ( $oud !== $rooster ) {
-            $data['klas'] = '';
-            $formats[]    = '%s';
-        }
+    // Het rooster van vóór deze bewerking; daarmee weet arrahma_deelname_bijwerken() welke
+    // deelname het betreft. De klas-kolom op de leerlingrij wordt niet meer gebruikt.
+    $oud_rooster = '';
+    if ( ! $nieuw ) {
+        $huidige     = arrahma_roosters_van( $id );
+        $oud_rooster = count( $huidige ) === 1 ? (string) $huidige[0] : '';
     }
     foreach ( $kolommen as $f ) {
         $waarde      = array_key_exists( $f, $values ) && $heeft( $f ) ? $values[ $f ] : ( $leeg[ $f ] ?? '' );
@@ -2923,12 +2976,71 @@ function arrahma_sla_inschrijving_op( int $id, array $values, array $velden ): a
         if ( $wpdb->insert( $table, $data, $formats ) === false ) {
             return [ 'id' => 0, 'fouten' => [ 'Opslaan in de database is mislukt.' ] ];
         }
-        return [ 'id' => (int) $wpdb->insert_id, 'fouten' => [] ];
+        $id = (int) $wpdb->insert_id;
+        arrahma_deelname_bijwerken( $id, $values, $velden, '' );
+        return [ 'id' => $id, 'fouten' => [] ];
     }
     if ( $wpdb->update( $table, $data, [ 'id' => $id ], $formats, [ '%d' ] ) === false ) {
         return [ 'id' => $id, 'fouten' => [ 'Opslaan in de database is mislukt.' ] ];
     }
+    arrahma_deelname_bijwerken( $id, $values, $velden, $oud_rooster );
     return [ 'id' => $id, 'fouten' => [] ];
+}
+
+/**
+ * Schrijft de lesgebonden velden van een bewerking door naar de deelname.
+ *
+ * De formulieren leveren persoons- én lesvelden in één keer aan; hier gaan de lesvelden naar de
+ * juiste deelname. Welke dat is: die van het oude rooster als het rooster wijzigt, anders de enige
+ * deelname van de leerling. Heeft de leerling er meer en zegt het formulier niet welke, dan
+ * gebeurt er bewust niets — dan is de les niet bepaald.
+ *
+ * Een rooster wijzigen betekent hier verplaatsen, niet een les erbij; lessen toevoegen gaat
+ * straks via een eigen scherm.
+ */
+function arrahma_deelname_bijwerken( int $leerling, array $values, array $velden, string $oud_rooster ): void {
+    global $wpdb;
+    $tabel   = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $heeft   = function ( string $veld ) use ( $velden ) { return in_array( $veld, $velden, true ); };
+    $rooster = $heeft( 'rooster' ) ? (string) ( $values['rooster'] ?? '' ) : '';
+
+    $bestaand = arrahma_deelnames_van( $leerling );
+    $doel     = null;
+    if ( $oud_rooster !== '' ) {
+        $doel = arrahma_deelname( $leerling, $oud_rooster );
+    } elseif ( count( $bestaand ) === 1 ) {
+        $doel = $bestaand[0];
+    }
+
+    // Rooster leeggemaakt: de leerling volgt deze les niet meer.
+    if ( $heeft( 'rooster' ) && $rooster === '' ) {
+        if ( $doel ) $wpdb->delete( $tabel, [ 'id' => (int) $doel['id'] ], [ '%d' ] );
+        return;
+    }
+
+    $kolommen = [];
+    if ( $heeft( 'rooster' ) )           $kolommen['rooster']           = $rooster;
+    if ( $heeft( 'niveau' ) )            $kolommen['niveau']            = (string) ( $values['niveau'] ?? '' );
+    if ( $heeft( 'status' ) )            $kolommen['status']            = (string) ( $values['status'] ?? 'nieuw' );
+    if ( $heeft( 'inschrijving_voor' ) ) $kolommen['inschrijving_voor'] = (string) ( $values['inschrijving_voor'] ?? '' );
+
+    if ( ! $doel ) {
+        // Nog geen deelname: alleen aanmaken als we weten om welke les het gaat.
+        if ( ( $kolommen['rooster'] ?? '' ) === '' ) return;
+        $wpdb->insert( $tabel, array_merge( [
+            'inschrijving_id'    => $leerling,
+            'klas'               => '',
+            'datum_inschrijving' => current_time( 'mysql' ),
+        ], $kolommen ), null );
+        return;
+    }
+
+    // Verhuist de leerling naar een ander blok, dan hoort hij niet meer bij zijn oude klas.
+    if ( isset( $kolommen['rooster'] ) && $kolommen['rooster'] !== (string) $doel['rooster'] ) {
+        if ( arrahma_volgt_les( $leerling, $kolommen['rooster'] ) ) return;   // zou botsen
+        $kolommen['klas'] = '';
+    }
+    if ( $kolommen ) $wpdb->update( $tabel, $kolommen, [ 'id' => (int) $doel['id'] ], null, [ '%d' ] );
 }
 
 /**
@@ -4469,6 +4581,88 @@ function arrahma_inactieve_statussen(): array {
     return [ 'afgewezen', 'uitgeschreven' ];
 }
 
+/**
+ * SQL-fragment "telt deze deelname mee", met de kolomnaam als voorvoegsel, bijv. "d.status".
+ *
+ * Tot 1.30.0 stonden er vier verschillende varianten van deze vraag in de queries — geen filter,
+ * != 'uitgeschreven', NOT IN ('afgewezen','uitgeschreven') en arrahma_inactieve_statussen() in
+ * PHP — die elkaar tegenspraken. Dit is nu de enige bron.
+ */
+function arrahma_actief_sql( string $kolom = 'status' ): string {
+    $lijst = array_map( function ( $s ) {
+        return "'" . esc_sql( $s ) . "'";
+    }, arrahma_inactieve_statussen() );
+    return $kolom . ' NOT IN (' . implode( ',', $lijst ) . ')';
+}
+
+// ── Deelnames: welke lessen volgt een leerling? ──────────────
+
+/** Alle deelnames van één leerling, oplopend op inschrijfdatum. [ [ rooster, niveau, klas, … ] ] */
+function arrahma_deelnames_van( int $leerling, bool $alleen_actief = false ): array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $waar  = $alleen_actief ? ' AND ' . arrahma_actief_sql() : '';
+    return (array) $wpdb->get_results( $wpdb->prepare(
+        "SELECT * FROM {$table} WHERE inschrijving_id = %d{$waar} ORDER BY datum_inschrijving, id",
+        $leerling
+    ), ARRAY_A );
+}
+
+/** Eén deelname, of null als deze leerling die les niet volgt. */
+function arrahma_deelname( int $leerling, string $rooster ): ?array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $rij   = $wpdb->get_row( $wpdb->prepare(
+        "SELECT * FROM {$table} WHERE inschrijving_id = %d AND rooster = %s",
+        $leerling, $rooster
+    ), ARRAY_A );
+    return is_array( $rij ) ? $rij : null;
+}
+
+/** Volgt deze leerling deze les? Gebruikt om een gepost rooster te toetsen. */
+function arrahma_volgt_les( int $leerling, string $rooster ): bool {
+    return arrahma_deelname( $leerling, $rooster ) !== null;
+}
+
+/** Legt de deelname vast die bij een zojuist ingevoegde inschrijving hoort. */
+function arrahma_deelname_aanmaken( int $leerling, array $rij ): void {
+    global $wpdb;
+    $rooster = (string) ( $rij['rooster'] ?? '' );
+    if ( $leerling <= 0 || $rooster === '' ) return;
+
+    $wpdb->insert( $wpdb->prefix . ARRAHMA_DEELNAME_TABLE, [
+        'inschrijving_id'    => $leerling,
+        'rooster'            => $rooster,
+        'niveau'             => (string) ( $rij['niveau'] ?? '' ),
+        'klas'               => '',
+        'inschrijving_voor'  => (string) ( $rij['inschrijving_voor'] ?? '' ),
+        'status'             => (string) ( $rij['status'] ?? 'nieuw' ),
+        'groep_id'           => $rij['groep_id'] ?? null,
+        'datum_inschrijving' => (string) ( $rij['datum_inschrijving'] ?? current_time( 'mysql' ) ),
+    ], null );
+}
+
+/** Het rooster achter een eenheidsleutel (blok of klas-id), of '' als die niet bestaat. */
+function arrahma_rooster_van_eenheid( string $sleutel ): string {
+    if ( $sleutel === '' ) return '';
+    $eenheid = arrahma_eenheid( $sleutel );
+    return $eenheid ? (string) $eenheid['slot'] : '';
+}
+
+/** Leerling-id's die deze les volgen; de allowlist bij het indelen en verplaatsen. */
+function arrahma_leerling_ids_in_slot( string $slot ): array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    return array_map( 'intval', $wpdb->get_col( $wpdb->prepare(
+        "SELECT inschrijving_id FROM {$table} WHERE rooster = %s", $slot
+    ) ) );
+}
+
+/** De roosters van één leerling, in volgorde. */
+function arrahma_roosters_van( int $leerling, bool $alleen_actief = false ): array {
+    return array_column( arrahma_deelnames_van( $leerling, $alleen_actief ), 'rooster' );
+}
+
 // ── Rol en toegang ───────────────────────────────────────────
 
 /** Rol "Docent": alleen lezen + aanwezigheid. Idempotent, draait bij elke versie-update. */
@@ -4649,11 +4843,19 @@ function arrahma_mag_eenheid( string $sleutel ): ?array {
 }
 
 /** Actieve leerlingen van een blok/groep, op naam. */
+/**
+ * Actieve leerlingen van één les. De leerlinggegevens komen uit de leerlingtabel, de lesgebonden
+ * velden (niveau, klas, status) uit de deelname — die horen bij de les, niet bij de persoon.
+ */
 function arrahma_leerlingen_van_slot( string $slot ): array {
     global $wpdb;
-    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    $l = $wpdb->prefix . ARRAHMA_TABLE;
+    $d = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
     return $wpdb->get_results( $wpdb->prepare(
-        "SELECT * FROM {$table} WHERE rooster = %s AND status NOT IN ('afgewezen','uitgeschreven') ORDER BY voornaam, achternaam",
+        "SELECT l.*, d.rooster, d.niveau, d.klas, d.inschrijving_voor, d.status, d.id AS deelname_id
+         FROM {$d} d INNER JOIN {$l} l ON l.id = d.inschrijving_id
+         WHERE d.rooster = %s AND " . arrahma_actief_sql( 'd.status' ) . "
+         ORDER BY l.voornaam, l.achternaam",
         $slot
     ) );
 }
@@ -4706,15 +4908,21 @@ function arrahma_mag_leerling( $rij ): bool {
     if ( ! $rij ) return false;
     if ( arrahma_is_bestuur() ) return true;
     if ( ! current_user_can( ARRAHMA_DOCENT_CAP ) ) return false;
-    if ( in_array( $rij->status, arrahma_inactieve_statussen(), true ) ) return false;
+    // Een leerling kan meerdere lessen volgen: wie één daarvan geeft, mag de leerling zien.
+    // Toegang kijkt naar de actieve deelnames, niet naar de status op de leerlingrij.
+    $deelnames = arrahma_deelnames_van( (int) $rij->id, true );
+    if ( ! $deelnames ) return false;
 
-    $slot    = (string) $rij->rooster;
-    $klas    = (string) ( $rij->klas ?? '' );
-    $klassen = arrahma_klassen_van_slot( $slot );
-    foreach ( arrahma_docent_eenheden( get_current_user_id() ) as $eenheid ) {
-        if ( $eenheid['slot'] !== $slot ) continue;
-        if ( $eenheid['klas'] === '' || $eenheid['klas'] === $klas || ! isset( $klassen[ $klas ] ) ) {
-            return true;
+    $eenheden = arrahma_docent_eenheden( get_current_user_id() );
+    foreach ( $deelnames as $deelname ) {
+        $slot    = (string) $deelname['rooster'];
+        $klas    = (string) ( $deelname['klas'] ?? '' );
+        $klassen = arrahma_klassen_van_slot( $slot );
+        foreach ( $eenheden as $eenheid ) {
+            if ( $eenheid['slot'] !== $slot ) continue;
+            if ( $eenheid['klas'] === '' || $eenheid['klas'] === $klas || ! isset( $klassen[ $klas ] ) ) {
+                return true;
+            }
         }
     }
     return false;
@@ -4980,19 +5188,28 @@ add_action( 'wp_ajax_arrahma_aanwezigheid', 'arrahma_ajax_aanwezigheid' );
 function arrahma_ajax_aanwezigheid(): void {
     check_ajax_referer( 'arrahma_aanwezigheid', 'nonce' );
 
-    $id     = absint( $_POST['inschrijving_id'] ?? 0 );
-    $datum  = sanitize_text_field( wp_unslash( $_POST['datum'] ?? '' ) );
-    $status = sanitize_key( wp_unslash( $_POST['status'] ?? '' ) );
-    $rij    = arrahma_haal_inschrijving( $id );
+    $id      = absint( $_POST['inschrijving_id'] ?? 0 );
+    $datum   = sanitize_text_field( wp_unslash( $_POST['datum'] ?? '' ) );
+    $status  = sanitize_key( wp_unslash( $_POST['status'] ?? '' ) );
+    $sleutel = sanitize_key( wp_unslash( $_POST['eenheid'] ?? '' ) );
+    $rij     = arrahma_haal_inschrijving( $id );
 
     if ( ! arrahma_mag_leerling( $rij ) ) {
         wp_send_json_error( [ 'bericht' => 'Je hebt geen toegang tot deze leerling.' ], 403 );
     }
-    $bezwaar = arrahma_aanwezigheid_bezwaar( (string) $rij->rooster, $datum, $status );
+
+    // Het rooster komt van de lijst waar de docent naar kijkt, niet van de leerlingrij: een
+    // leerling kan meerdere lessen volgen, en dan zou de aanwezigheid op de verkeerde belanden.
+    $rooster = arrahma_rooster_van_eenheid( $sleutel );
+    if ( $rooster === '' || ! arrahma_volgt_les( $id, $rooster ) ) {
+        wp_send_json_error( [ 'bericht' => 'Deze leerling volgt deze les niet.' ], 400 );
+    }
+
+    $bezwaar = arrahma_aanwezigheid_bezwaar( $rooster, $datum, $status );
     if ( $bezwaar !== null ) {
         wp_send_json_error( [ 'bericht' => $bezwaar ], 400 );
     }
-    if ( ! arrahma_zet_aanwezigheid( $id, $rij->rooster, $datum, $status ) ) {
+    if ( ! arrahma_zet_aanwezigheid( $id, $rooster, $datum, $status ) ) {
         wp_send_json_error( [ 'bericht' => 'Opslaan mislukt, probeer het opnieuw.' ], 500 );
     }
     wp_send_json_success( [ 'status' => $status ] );
@@ -5050,7 +5267,15 @@ function arrahma_verwerk_afmelding_post(): void {
     $rij = arrahma_haal_inschrijving( $leerling );
     if ( ! arrahma_mag_leerling( $rij ) ) $klaar( 'geen_toegang' );
 
-    $slot   = (string) $rij->rooster;
+    // Het meegestuurde rooster bepaalt de les — een leerling kan er meerdere volgen. Valt dat weg,
+    // dan de enige les van de leerling; heeft die er meer, dan is de les niet bepaald.
+    $slot = sanitize_key( wp_unslash( $_POST['rooster'] ?? '' ) );
+    if ( $slot === '' ) {
+        $roosters = arrahma_roosters_van( $leerling );
+        $slot     = count( $roosters ) === 1 ? (string) $roosters[0] : '';
+    }
+    if ( $slot === '' || ! arrahma_volgt_les( $leerling, $slot ) ) $klaar( 'mislukt' );
+
     $status = ( $actie === 'intrekken' ) ? '' : 'afgemeld';
 
     // Intrekken mag alleen een afmelding raken die nog niet geweest is; een ingevulde presentie
@@ -8227,6 +8452,7 @@ function arrahma_docenten_presentie( string $basis, string $sleutel ): void {
     echo '<div class="arr-st-legenda" aria-hidden="true"><span></span><span>Leerling</span><span>Aanw.</span><span>Laat</span><span>Afgem.</span><span>Afw.</span></div>';
     echo '<div id="arr-presentie" class="arr-presentie" data-ajax="' . esc_url( admin_url( 'admin-ajax.php' ) ) . '" data-nonce="'
         . esc_attr( wp_create_nonce( 'arrahma_aanwezigheid' ) ) . '" data-datum="' . esc_attr( $datum ) . '"'
+        . ' data-eenheid="' . esc_attr( $sleutel ) . '"'
         . ( $vooruit ? ' data-vooruit="1"' : '' ) . '>';
 
     foreach ( $secties as $sectie ) {
@@ -8274,6 +8500,8 @@ function arrahma_docenten_presentie_js(): void {
       if (!root) return;
       var LABEL = <?= $labels ?>, ORDE = Object.keys(LABEL);
       var url = root.getAttribute('data-ajax'), nonce = root.getAttribute('data-nonce'), datum = root.getAttribute('data-datum');
+      // De server leidt het rooster hieruit af, niet uit de leerling: die kan meerdere lessen volgen.
+      var eenheid = root.getAttribute('data-eenheid') || '';
       var vooruit = root.getAttribute('data-vooruit') === '1';   // komende les: alleen afmelden
       var rijen = Array.prototype.slice.call(root.querySelectorAll('.arr-rij'));
       var bezig = 0, mislukt = 0;
@@ -8331,6 +8559,7 @@ function arrahma_docenten_presentie_js(): void {
         fd.append('nonce', nonce);
         fd.append('inschrijving_id', rij.getAttribute('data-id'));
         fd.append('datum', datum);
+        fd.append('eenheid', eenheid);
         fd.append('status', status);
 
         return fetch(url, { method: 'POST', body: fd, credentials: 'same-origin' })
@@ -8996,15 +9225,22 @@ function arrahma_beheer_velden(): array {
 function arrahma_mag_leerling_beheren( $rij ): bool {
     if ( ! $rij || ! arrahma_mag_beheer() ) return false;
     if ( arrahma_is_bestuur() ) return true;
-    return isset( arrahma_beheer_slots()[ (string) ( $rij->rooster ?? '' ) ] );
+    $mag = arrahma_beheer_slots();
+    foreach ( arrahma_roosters_van( (int) $rij->id ) as $slot ) {
+        if ( isset( $mag[ (string) $slot ] ) ) return true;
+    }
+    return false;
 }
 
 /** Alle inschrijvingen van een blok, ook de uitgeschrevene — hier wordt immers de administratie gedaan. */
 function arrahma_beheer_leerlingen_van_slot( string $slot ): array {
     global $wpdb;
-    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    $l = $wpdb->prefix . ARRAHMA_TABLE;
+    $d = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
     return $wpdb->get_results( $wpdb->prepare(
-        "SELECT * FROM {$table} WHERE rooster = %s ORDER BY voornaam, achternaam",
+        "SELECT l.*, d.rooster, d.niveau, d.klas, d.inschrijving_voor, d.status
+         FROM {$d} d INNER JOIN {$l} l ON l.id = d.inschrijving_id
+         WHERE d.rooster = %s ORDER BY l.voornaam, l.achternaam",
         $slot
     ) );
 }
@@ -9523,10 +9759,13 @@ function arrahma_verwerk_beheer_export(): void {
 /** Inschrijvingen van de eigen blokken, zonder bankgegevens — die blijven in wp-admin. */
 function arrahma_export_inschrijvingen_csv( array $slots ): void {
     global $wpdb;
-    $table  = $wpdb->prefix . ARRAHMA_TABLE;
+    $l      = $wpdb->prefix . ARRAHMA_TABLE;
+    $d      = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
     $in     = implode( ',', array_fill( 0, count( $slots ), '%s' ) );
     $rijen  = $wpdb->get_results( $wpdb->prepare(
-        "SELECT * FROM {$table} WHERE rooster IN ({$in}) ORDER BY rooster, voornaam, achternaam", $slots
+        "SELECT l.*, d.rooster, d.niveau, d.klas, d.inschrijving_voor, d.status, d.datum_inschrijving
+         FROM {$d} d INNER JOIN {$l} l ON l.id = d.inschrijving_id
+         WHERE d.rooster IN ({$in}) ORDER BY d.rooster, l.voornaam, l.achternaam", $slots
     ), ARRAY_A );
     $cats   = arrahma_category_labels();
 
@@ -9857,6 +10096,7 @@ function arrahma_docenten_leerling_afmeldingen( $rij, string $sleutel ): void {
         echo '<form method="post" class="arr-afmeld-form">'
             . '<input type="hidden" name="arrahma_afmeld_actie" value="afmelden">'
             . '<input type="hidden" name="leerling" value="' . $id . '">'
+            . '<input type="hidden" name="rooster" value="' . esc_attr( $slot ) . '">'
             . '<input type="hidden" name="eenheid" value="' . esc_attr( $sleutel ) . '">'
             . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_afmelding_' . $id ) ) . '">'
             . '<label class="arr-sr" for="arr-afmeld-datum">Lesdag om voor af te melden</label>'
@@ -9886,6 +10126,7 @@ function arrahma_docenten_leerling_afmeldingen( $rij, string $sleutel ): void {
             echo '<form method="post" class="arr-afmeld-weg">'
                 . '<input type="hidden" name="arrahma_afmeld_actie" value="intrekken">'
                 . '<input type="hidden" name="leerling" value="' . $id . '">'
+                . '<input type="hidden" name="rooster" value="' . esc_attr( $slot ) . '">'
                 . '<input type="hidden" name="eenheid" value="' . esc_attr( $sleutel ) . '">'
                 . '<input type="hidden" name="datum" value="' . esc_attr( $r['lesdatum'] ) . '">'
                 . '<input type="hidden" name="_arrahma_nonce" value="' . esc_attr( wp_create_nonce( 'arrahma_afmelding_' . $id ) ) . '">'
@@ -10604,8 +10845,12 @@ add_action( 'admin_menu', function () {
 /** Aantal actieve leerlingen per blok/groep. */
 function arrahma_actieve_aantallen_per_slot(): array {
     global $wpdb;
-    $table = $wpdb->prefix . ARRAHMA_TABLE;
-    $rows  = $wpdb->get_results( "SELECT rooster, COUNT(*) AS cnt FROM {$table} WHERE rooster != '' AND status NOT IN ('afgewezen','uitgeschreven') GROUP BY rooster" );
+    $d    = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $l    = $wpdb->prefix . ARRAHMA_TABLE;
+    $rows = $wpdb->get_results(
+        "SELECT d.rooster, COUNT(*) AS cnt FROM {$d} d INNER JOIN {$l} l ON l.id = d.inschrijving_id
+         WHERE d.rooster != '' AND " . arrahma_actief_sql( 'd.status' ) . " GROUP BY d.rooster"
+    );
     $uit   = [];
     foreach ( $rows as $row ) $uit[ $row->rooster ] = (int) $row->cnt;
     return $uit;
@@ -10614,7 +10859,8 @@ function arrahma_actieve_aantallen_per_slot(): array {
 /** Verwerkt één beheeractie op de Klassen-pagina en geeft een melding terug: [ ok, tekst ]. */
 function arrahma_klassen_actie( string $actie ): array {
     global $wpdb;
-    $table   = $wpdb->prefix . ARRAHMA_TABLE;
+    $table     = $wpdb->prefix . ARRAHMA_TABLE;
+    $deelnames = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
     $slots   = arrahma_roster_labels();
     $klassen = arrahma_klassen();
     $post    = function ( string $veld ): string { return trim( sanitize_text_field( wp_unslash( $_POST[ $veld ] ?? '' ) ) ); };
@@ -10651,20 +10897,21 @@ function arrahma_klassen_actie( string $actie ): array {
             if ( ! isset( $klassen[ $id ] ) ) return [ false, 'Klas niet gevonden.' ];
             unset( $klassen[ $id ] );
             update_option( ARRAHMA_KLASSEN_OPTION, $klassen, false );
-            $wpdb->update( $table, [ 'klas' => '' ], [ 'klas' => $id ], [ '%s' ], [ '%s' ] );
+            $wpdb->update( $deelnames, [ 'klas' => '' ], [ 'klas' => $id ], [ '%s' ], [ '%s' ] );
             return [ true, 'Klas verwijderd. De leerlingen staan weer bij "Nog niet in een klas"; de aanwezigheid blijft bewaard.' ];
 
         case 'indeling_opslaan':
             $slot      = $post( 'slot' );
             $geldig    = arrahma_klassen_van_slot( $slot );
             $indeling  = isset( $_POST['indeling'] ) && is_array( $_POST['indeling'] ) ? wp_unslash( $_POST['indeling'] ) : [];
-            $in_slot   = array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT id FROM {$table} WHERE rooster = %s", $slot ) ) );
+            $in_slot   = arrahma_leerling_ids_in_slot( $slot );
             $gewijzigd = 0;
             foreach ( $indeling as $id => $klas ) {
                 $id   = (int) $id;
                 $klas = sanitize_key( $klas );
                 if ( ! in_array( $id, $in_slot, true ) || ( $klas !== '' && ! isset( $geldig[ $klas ] ) ) ) continue;
-                $gewijzigd += (int) $wpdb->update( $table, [ 'klas' => $klas ], [ 'id' => $id ], [ '%s' ], [ '%d' ] );
+                // De klas hangt aan de deelname: dezelfde leerling kan in een ander blok een andere klas hebben.
+                $gewijzigd += (int) $wpdb->update( $deelnames, [ 'klas' => $klas ], [ 'inschrijving_id' => $id, 'rooster' => $slot ], [ '%s' ], [ '%d', '%s' ] );
             }
             return [ true, 'Indeling opgeslagen (' . $gewijzigd . ' gewijzigd).' ];
 
@@ -10677,11 +10924,11 @@ function arrahma_klassen_actie( string $actie ): array {
             if ( $doel !== '' && ! isset( $geldig[ $doel ] ) ) return [ false, 'Onbekende klas.' ];
             $ids     = array_filter( array_map( 'absint', (array) ( $_POST['leerlingen'] ?? [] ) ) );
             if ( ! $ids ) return [ false, 'Selecteer eerst leerlingen.' ];
-            $in_slot = array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT id FROM {$table} WHERE rooster = %s", $slot ) ) );
+            $in_slot = arrahma_leerling_ids_in_slot( $slot );
             $gedaan  = 0;
             foreach ( $ids as $id ) {
                 if ( ! in_array( (int) $id, $in_slot, true ) ) continue;
-                $wpdb->update( $table, [ 'klas' => $doel ], [ 'id' => (int) $id ], [ '%s' ], [ '%d' ] );
+                $wpdb->update( $deelnames, [ 'klas' => $doel ], [ 'inschrijving_id' => (int) $id, 'rooster' => $slot ], [ '%s' ], [ '%d', '%s' ] );
                 $gedaan++;
             }
             return [ true, $gedaan . ' leerling' . ( $gedaan === 1 ? '' : 'en' ) . ( $doel !== '' ? ' in ' . $geldig[ $doel ] . ' gezet.' : ' uit de klas gehaald.' ) ];
@@ -10699,7 +10946,7 @@ function arrahma_klassen_actie( string $actie ): array {
             $ids = array_filter( array_map( 'absint', (array) ( $_POST['leerlingen'] ?? [] ) ) );
             if ( ! $ids ) return [ false, 'Selecteer eerst leerlingen.' ];
 
-            $in_slot = array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT id FROM {$table} WHERE rooster = %s", $slot ) ) );
+            $in_slot = arrahma_leerling_ids_in_slot( $slot );
             $ruimte  = arrahma_cap_for( $doel ) - arrahma_rooster_count( $doel );
             $gedaan  = 0;
             foreach ( $ids as $id ) {
@@ -10707,8 +10954,10 @@ function arrahma_klassen_actie( string $actie ): array {
                 if ( $gedaan >= $ruimte ) {
                     return [ false, $gedaan . ' verplaatst; daarna zat ' . arrahma_roster_label( $doel ) . ' vol.' ];
                 }
-                // De klas hoort bij het oude blok en gaat dus niet mee.
-                $wpdb->update( $table, [ 'rooster' => $doel, 'klas' => '' ], [ 'id' => (int) $id ], [ '%s', '%s' ], [ '%d' ] );
+                // De klas hoort bij het oude blok en gaat dus niet mee. Volgt de leerling het doelblok
+                // al, dan is verplaatsen zinloos: de deelname zou botsen op (leerling, rooster).
+                if ( arrahma_volgt_les( (int) $id, $doel ) ) continue;
+                $wpdb->update( $deelnames, [ 'rooster' => $doel, 'klas' => '' ], [ 'inschrijving_id' => (int) $id, 'rooster' => $slot ], [ '%s', '%s' ], [ '%d', '%s' ] );
                 $gedaan++;
             }
             return [ true, $gedaan . ' leerling' . ( $gedaan === 1 ? '' : 'en' ) . ' verplaatst naar ' . arrahma_roster_label( $doel ) . '.' ];
@@ -11294,7 +11543,7 @@ function arrahma_eigen_zichtbaar_opties( string $huidig ): string {
 /** Hoeveel inschrijvingen (elke status) horen bij deze les? */
 function arrahma_slot_aantal_leerlingen( string $slot ): int {
     global $wpdb;
-    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    $table = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
     return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$table} WHERE rooster = %s", $slot ) );
 }
 

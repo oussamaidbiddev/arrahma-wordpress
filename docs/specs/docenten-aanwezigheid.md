@@ -104,6 +104,44 @@ Huisstijl (`arrahma_docenten_css()`): Open Sans; Roboto Slab alleen voor datums 
 leisteen / rood, altijd samen met een icoon of letter. Lettertypen komen van de site zelf (geen Google-verzoek).
 Alles afgeschermd onder `.arr-doc`. De pagina-URL wordt vastgelegd in optie `arrahma_docenten_url`.
 
+### Eén leerling, meerdere lessen (1.30.0, fase 1)
+
+De tabel `arrahma_inschrijvingen` mengde twee dingen: wie iemand is (naam, contact, adres, bank) en
+wat iemand volgt (categorie, niveau, rooster, klas, status). Dat tweede was enkelvoudig, dus een
+leerling met twee lessen werd een tweede keer ingeschreven — met twee id's, twee
+aanwezigheidsgeschiedenissen en twee notitiedraden.
+
+Sinds 1.30.0 staat "wat iemand volgt" in **`{prefix}arrahma_deelnames`**: één rij per
+(leerling, rooster), met `niveau`, `klas`, `inschrijving_voor`, `status`, `groep_id` en
+`datum_inschrijving`, en `UNIQUE (inschrijving_id, rooster)`. De leerlingrij blijft wie iemand is,
+en `id` blijft de leerling-id — daarom hoefden `arrahma_aanwezigheid` en `arrahma_notities` niet
+mee: die hingen al aan `inschrijving_id`, en de aanwezigheidstabel droeg zelf al een `rooster`.
+
+- **Migratie**: `arrahma_vul_deelnames_aan()` geeft elke bestaande rij met een rooster één deelname.
+  Idempotent (`INSERT IGNORE` op de unieke sleutel) en draait mee op de bestaande
+  `plugins_loaded`-versiehaak. De lesvelden blijven op de leerlingrij staan maar worden niet meer
+  gelezen of geschreven: dat is het vangnet voor wie de vorige pluginversie terugzet. Ze verdwijnen
+  in een latere versie.
+- **Lezen** gaat via `arrahma_deelnames_van()`, `arrahma_deelname()`, `arrahma_roosters_van()` en
+  `arrahma_volgt_les()`. De lijsten (`arrahma_leerlingen_van_slot()` en de beheerlijst) joinen de
+  twee tabellen en zetten de deelnamevelden ná `l.*`, zodat `$rij->rooster`, `->klas`, `->niveau`
+  en `->status` blijven werken maar de waarde van díe les dragen.
+- **Tellen** gebeurt op deelnames, niet op leerlingen: wie twee lessen volgt bezet in beide een
+  plaats. De tellers joinen ook de leerlingtabel, zodat een deelname zonder leerling nergens
+  meetelt — dan lopen de aantallen niet uiteen met de lijsten.
+- **Eén statusregel.** `arrahma_actief_sql()` is nu de enige bron voor "telt deze deelname mee".
+  Daarvóór stonden er vier varianten in de queries die elkaar tegenspraken; de capaciteitscheck bij
+  het inschrijven telde afgewezen en uitgeschreven leerlingen zelfs mee. Dat doet hij niet meer.
+- **Toegang** (`arrahma_mag_leerling()`, `arrahma_mag_leerling_beheren()`) kijkt langs álle
+  deelnames, zodat de docent van de tweede les de leerling ook ziet.
+- **De aanwezigheidsfout is dicht.** `arrahma_ajax_aanwezigheid()` nam het rooster van de
+  leerlingrij; met twee lessen belandde "aanwezig" op lijst B dus op les A. Het rooster komt nu uit
+  de eenheid waar de docent naar kijkt (`data-eenheid` op de presentielijst) en wordt getoetst tegen
+  de deelnames. Hetzelfde voor het afmeldformulier, dat nu zijn rooster meestuurt.
+
+Wat hierna nog komt: het samenvoegen van bestaande dubbele leerlingen, en de schermen waarin een
+leerling meerdere lessen tegelijk toont en je er lessen bij kunt zetten.
+
 ### Vooraf afmelden (1.29.0)
 
 Een ouder meldt een kind af voor een les die nog moet komen. Dat kan nu op twee plekken, allebei
