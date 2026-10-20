@@ -139,8 +139,31 @@ mee: die hingen al aan `inschrijving_id`, en de aanwezigheidstabel droeg zelf al
   de eenheid waar de docent naar kijkt (`data-eenheid` op de presentielijst) en wordt getoetst tegen
   de deelnames. Hetzelfde voor het afmeldformulier, dat nu zijn rooster meestuurt.
 
-Wat hierna nog komt: de schermen waarin een leerling meerdere lessen tegelijk toont en je er
-lessen bij kunt zetten (fase 3).
+### Meerdere lessen in de schermen (1.32.0, fase 3)
+
+- **De les in beeld.** `arrahma_haal_inschrijving( $id, $rooster )` legt de lesvelden van één
+  deelname over de leerlingrij: die van `$rooster` als de leerling die les volgt, anders de eerste
+  actieve. De lesvelden op de leerlingrij zelf (sinds 1.30.0 stilgezet) worden nergens meer gelezen.
+  `arrahma_leerling_les_in_beeld()` kiest op de leerlingpagina welke les: die van `?eenheid=`, anders
+  de eerste die de bezoeker zelf geeft.
+- **Leerlingpagina**: één regel per les bovenaan; aanwezigheid en afmeldingen gaan over de les in
+  beeld, met een wisselaar als er meer zijn. Notities en contactgegevens horen bij de persoon.
+- **Lessen beheren**: `arrahma_sla_deelname_op()` (toevoegen of niveau/status bijwerken; de doelgroep
+  volgt uit de les via `arrahma_categorie_van_slot()`, capaciteit telt alleen als er een plaats bíj
+  komt) en `arrahma_verwijder_deelname()` (weigert zolang er aanwezigheid op de les staat — dan is
+  *uitgeschreven* de weg). In wp-admin staat onder het bewerkformulier een sectie *Lessen*; het
+  formulier erboven gaat bij een bestaande leerling alleen nog over de persoon, anders zou opslaan
+  de niet-getoonde lesvelden wissen. Op /docenten bewerkt het beheerscherm de leerling in de
+  context van één les (`?slot=`), met een kaart *Lessen* en "uitschrijven uit deze les".
+- **wp-admin-overzicht**: per leerling alle lessen met hun eigen status; snel de status zetten kan
+  alleen bij één les. Filter en tellers gaan over les-inschrijvingen.
+- **E-mail**: `arrahma_email_recipients()` levert één rij per les (voor `{lesmomenten}`) maar elke
+  naam één keer; ook `arrahma_names_from_rows()` ontdubbelt op leerling.
+- **Signaallijst**: per leerling én les, zodat absenties uit twee lessen niet worden opgeteld.
+- **Exports**: de wp-admin-export geeft één regel per les met de persoonsgegevens herhaald; de
+  aanwezigheidsexport haalt klas en doelgroep van de les van die regel; de notitie-export noemt alle
+  lessen van de leerling.
+- **Zoeken** toont alle lessen van een leerling, en "inactief" alleen als hij nergens meer actief is.
 
 ### Dubbele leerlingen samenvoegen (1.31.0, fase 2)
 
