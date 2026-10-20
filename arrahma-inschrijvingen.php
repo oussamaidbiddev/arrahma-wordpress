@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.30.0
+ * Version:     1.31.0
  * Author:      Vereniging Arrahma
  */
 
@@ -21,7 +21,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.30.0' );
+define( 'ARRAHMA_VERSION',     '1.31.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -10833,6 +10833,492 @@ body.arr-docentenpagina :is(.elementor-section,.elementor-container,.elementor-c
   --padding-top:0px;--padding-right:0px;--padding-bottom:0px;--padding-left:0px;--gap:0px;--row-gap:0px;--column-gap:0px;--content-width:100%}
 body.arr-docentenpagina .elementor-widget:not(:last-child){margin-bottom:0!important}
 </style>';
+}
+
+// ── Dubbele leerlingen samenvoegen (1.31.0) ──────────────────
+//
+// Wie een tweede les volgde, werd tot 1.30.0 een tweede keer ingeschreven: dezelfde persoon met
+// twee id's, twee aanwezigheidsgeschiedenissen en twee notitiedraden. Dit scherm zoekt die paren en
+// voegt ze op verzoek samen. Nooit automatisch: de plugin stelt voor, het bestuur beslist per paar.
+
+const ARRAHMA_GEEN_DUBBEL_OPTION   = 'arrahma_geen_dubbel';    // [ "a-b" => [ door, op ] ]
+const ARRAHMA_SAMENVOEG_LOG_OPTION = 'arrahma_samenvoeg_log';  // laatste samenvoegingen
+const ARRAHMA_SAMENVOEG_LOG_MAX    = 200;
+
+/** Velden die bij de persoon horen en bij samenvoegen per veld gekozen kunnen worden. */
+function arrahma_persoonsvelden(): array {
+    return [
+        'voornaam'            => 'Voornaam',
+        'achternaam'          => 'Achternaam',
+        'geboortedatum'       => 'Geboortedatum',
+        'telefoon'            => 'Telefoon',
+        'email'               => 'E-mailadres',
+        'adres'               => 'Adres',
+        'postcode'            => 'Postcode',
+        'woonplaats'          => 'Woonplaats',
+        'cp_anders'           => 'Andere contactpersoon',
+        'cp_voornaam'         => 'Voornaam contactpersoon',
+        'cp_achternaam'       => 'Achternaam contactpersoon',
+        'cp_telefoon'         => 'Telefoon contactpersoon',
+        'rekeningnummer'      => 'Rekeningnummer',
+        'naam_rekeninghouder' => 'Naam rekeninghouder',
+        'betaalwijze'         => 'Betaalwijze',
+    ];
+}
+
+/** Telefoonnummer als vergelijkingssleutel: alleen cijfers, +31/0031 als 0. Te kort = geen sleutel. */
+function arrahma_telefoon_sleutel( string $telefoon ): string {
+    $cijfers = (string) preg_replace( '/\D+/', '', $telefoon );
+    if ( strpos( $cijfers, '0031' ) === 0 ) {
+        $cijfers = '0' . substr( $cijfers, 4 );
+    } elseif ( strpos( $cijfers, '31' ) === 0 && strlen( $cijfers ) === 11 ) {
+        $cijfers = '0' . substr( $cijfers, 2 );
+    }
+    return strlen( $cijfers ) >= 9 ? $cijfers : '';
+}
+
+function arrahma_paar_sleutel( int $a, int $b ): string {
+    return min( $a, $b ) . '-' . max( $a, $b );
+}
+
+/** Paren die het bestuur als "geen dubbele" heeft gemarkeerd. */
+function arrahma_geen_dubbel(): array {
+    $lijst = get_option( ARRAHMA_GEEN_DUBBEL_OPTION, [] );
+    return is_array( $lijst ) ? $lijst : [];
+}
+
+function arrahma_lege_datum( $datum ): bool {
+    $datum = (string) $datum;
+    return $datum === '' || $datum === '0000-00-00';
+}
+
+/**
+ * Waarom twee rijen met dezelfde naam waarschijnlijk dezelfde persoon zijn, of '' als ze dat niet zijn.
+ *
+ * Bewust streng: liever een gemist paar (dat je via "handmatig vergelijken" alsnog kunt pakken) dan
+ * een verkeerd voorstel. Twee verschillende geboortedata sluiten een paar altijd uit. Broertjes en
+ * zusjes delen wel het e-mailadres van de ouder, maar niet hun voornaam, dus die vallen er buiten.
+ */
+function arrahma_dubbel_reden( $x, $y ): string {
+    $gx = arrahma_lege_datum( $x->geboortedatum ?? '' ) ? '' : (string) $x->geboortedatum;
+    $gy = arrahma_lege_datum( $y->geboortedatum ?? '' ) ? '' : (string) $y->geboortedatum;
+    if ( $gx !== '' && $gy !== '' ) {
+        return $gx === $gy ? 'Zelfde naam en geboortedatum' : '';
+    }
+
+    $ex = strtolower( trim( (string) $x->email ) );
+    $ey = strtolower( trim( (string) $y->email ) );
+    if ( $ex !== '' && $ex === $ey ) return 'Zelfde naam en e-mailadres (geboortedatum ontbreekt)';
+
+    $tx = array_filter( [ arrahma_telefoon_sleutel( (string) $x->telefoon ), arrahma_telefoon_sleutel( (string) $x->cp_telefoon ) ] );
+    $ty = array_filter( [ arrahma_telefoon_sleutel( (string) $y->telefoon ), arrahma_telefoon_sleutel( (string) $y->cp_telefoon ) ] );
+    if ( array_intersect( $tx, $ty ) ) return 'Zelfde naam en telefoonnummer (geboortedatum ontbreekt)';
+
+    return '';
+}
+
+/** De oudste inschrijving eerst; dat is het voorstel voor de rij die blijft. */
+function arrahma_dubbel_volgorde( $x, $y ): array {
+    $dx = (string) $x->datum_inschrijving;
+    $dy = (string) $y->datum_inschrijving;
+    if ( $dx === $dy ) return (int) $x->id < (int) $y->id ? [ $x, $y ] : [ $y, $x ];
+    return $dx < $dy ? [ $x, $y ] : [ $y, $x ];
+}
+
+/** Voorgestelde paren: [ [ 'a' => oudste id, 'b' => id, 'reden' => tekst ] ]. */
+function arrahma_dubbel_kandidaten(): array {
+    global $wpdb;
+    $table = $wpdb->prefix . ARRAHMA_TABLE;
+    $rijen = $wpdb->get_results(
+        "SELECT id, voornaam, achternaam, geboortedatum, email, telefoon, cp_telefoon, datum_inschrijving FROM {$table}"
+    );
+
+    $per_naam = [];
+    foreach ( $rijen as $r ) {
+        $voor   = arrahma_klasnaam_sleutel( (string) $r->voornaam );
+        $achter = arrahma_klasnaam_sleutel( (string) $r->achternaam );
+        if ( $voor === '' || $achter === '' ) continue;
+        $per_naam[ $voor . '|' . $achter ][] = $r;
+    }
+
+    $genegeerd = arrahma_geen_dubbel();
+    $paren     = [];
+    foreach ( $per_naam as $groep ) {
+        $n = count( $groep );
+        for ( $i = 0; $i < $n; $i++ ) {
+            for ( $j = $i + 1; $j < $n; $j++ ) {
+                $reden = arrahma_dubbel_reden( $groep[ $i ], $groep[ $j ] );
+                if ( $reden === '' ) continue;
+                [ $a, $b ] = arrahma_dubbel_volgorde( $groep[ $i ], $groep[ $j ] );
+                if ( isset( $genegeerd[ arrahma_paar_sleutel( (int) $a->id, (int) $b->id ) ] ) ) continue;
+                $paren[] = [ 'a' => (int) $a->id, 'b' => (int) $b->id, 'reden' => $reden ];
+            }
+        }
+    }
+    return $paren;
+}
+
+/**
+ * Wat er bij samenvoegen precies gebeurt, vóórdat het gebeurt. Botsingen worden niet overschreven:
+ * de rij van de blijver wint, en de andere vervalt — daarom staan ze hier apart.
+ */
+function arrahma_samenvoeg_overzicht( int $blijver, int $weg ): array {
+    global $wpdb;
+    $a = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    $n = $wpdb->prefix . ARRAHMA_NOTITIE_TABLE;
+
+    $roosters_blijver = arrahma_roosters_van( $blijver );
+    $lessen_mee       = [];
+    $lessen_dubbel    = [];
+    foreach ( arrahma_deelnames_van( $weg ) as $deelname ) {
+        if ( in_array( $deelname['rooster'], $roosters_blijver, true ) ) {
+            $lessen_dubbel[] = $deelname;
+        } else {
+            $lessen_mee[] = $deelname;
+        }
+    }
+
+    $botsend = $wpdb->get_col( $wpdb->prepare(
+        "SELECT CONCAT(w.rooster, '|', w.lesdatum) FROM {$a} w
+         INNER JOIN {$a} b ON b.inschrijving_id = %d AND b.rooster = w.rooster AND b.lesdatum = w.lesdatum
+         WHERE w.inschrijving_id = %d ORDER BY w.lesdatum",
+        $blijver, $weg
+    ) );
+    $aanwezig = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$a} WHERE inschrijving_id = %d", $weg ) );
+    $notities = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$n} WHERE inschrijving_id = %d", $weg ) );
+
+    return [
+        'lessen_mee'     => $lessen_mee,
+        'lessen_dubbel'  => $lessen_dubbel,
+        'aanwezig_mee'   => $aanwezig - count( $botsend ),
+        'aanwezig_botst' => $botsend,
+        'notities'       => $notities,
+    ];
+}
+
+/**
+ * Voegt leerling $weg samen in leerling $blijver. $overnemen = persoonsvelden waarvan de waarde van
+ * $weg moet winnen. Geeft [ ok, melding ] terug.
+ *
+ * Volgorde met opzet: eerst alles verhuizen, de leerlingrij van $weg pas als laatste weg. Gaat er
+ * halverwege iets mis, dan hangt niets aan een rij die niet meer bestaat (en op InnoDB draait het
+ * geheel bovendien in een transactie).
+ */
+function arrahma_samenvoegen( int $blijver, int $weg, array $overnemen ): array {
+    global $wpdb;
+    if ( $blijver <= 0 || $weg <= 0 || $blijver === $weg ) return [ false, 'Kies twee verschillende leerlingen.' ];
+
+    $l = $wpdb->prefix . ARRAHMA_TABLE;
+    $d = $wpdb->prefix . ARRAHMA_DEELNAME_TABLE;
+    $a = $wpdb->prefix . ARRAHMA_AANWEZIG_TABLE;
+    $n = $wpdb->prefix . ARRAHMA_NOTITIE_TABLE;
+
+    $rij_blijver = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$l} WHERE id = %d", $blijver ), ARRAY_A );
+    $rij_weg     = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$l} WHERE id = %d", $weg ), ARRAY_A );
+    if ( ! $rij_blijver || ! $rij_weg ) {
+        return [ false, 'Een van beide leerlingen bestaat niet meer — misschien is dit paar al samengevoegd.' ];
+    }
+
+    $overzicht = arrahma_samenvoeg_overzicht( $blijver, $weg );
+
+    $data = [];
+    foreach ( array_keys( arrahma_persoonsvelden() ) as $veld ) {
+        if ( in_array( $veld, $overnemen, true ) ) $data[ $veld ] = $rij_weg[ $veld ];
+    }
+
+    $wpdb->query( 'START TRANSACTION' );
+    $ok = true;
+    if ( $data ) $ok = false !== $wpdb->update( $l, $data, [ 'id' => $blijver ] );
+
+    // Lessen: volgen ze allebei dezelfde les, dan blijft die van de blijver en vervalt de andere.
+    $ok = $ok && false !== $wpdb->query( $wpdb->prepare(
+        "DELETE w FROM {$d} w INNER JOIN {$d} b ON b.inschrijving_id = %d AND b.rooster = w.rooster WHERE w.inschrijving_id = %d",
+        $blijver, $weg
+    ) );
+    $ok = $ok && false !== $wpdb->update( $d, [ 'inschrijving_id' => $blijver ], [ 'inschrijving_id' => $weg ], [ '%d' ], [ '%d' ] );
+
+    // Aanwezigheid: dezelfde les op dezelfde dag bij allebei → die van de blijver blijft.
+    $ok = $ok && false !== $wpdb->query( $wpdb->prepare(
+        "DELETE w FROM {$a} w INNER JOIN {$a} b ON b.inschrijving_id = %d AND b.rooster = w.rooster AND b.lesdatum = w.lesdatum
+         WHERE w.inschrijving_id = %d",
+        $blijver, $weg
+    ) );
+    $ok = $ok && false !== $wpdb->update( $a, [ 'inschrijving_id' => $blijver ], [ 'inschrijving_id' => $weg ], [ '%d' ], [ '%d' ] );
+
+    $ok = $ok && false !== $wpdb->update( $n, [ 'inschrijving_id' => $blijver ], [ 'inschrijving_id' => $weg ], [ '%d' ], [ '%d' ] );
+    $ok = $ok && false !== $wpdb->delete( $l, [ 'id' => $weg ], [ '%d' ] );
+
+    if ( ! $ok ) {
+        $wpdb->query( 'ROLLBACK' );
+        return [ false, 'Samenvoegen is mislukt; probeer het opnieuw. Fout: ' . $wpdb->last_error ];
+    }
+    $wpdb->query( 'COMMIT' );
+
+    // Een onomkeerbare actie hoort een spoor te hebben.
+    $naam = trim( $rij_blijver['voornaam'] . ' ' . $rij_blijver['achternaam'] );
+    $log  = get_option( ARRAHMA_SAMENVOEG_LOG_OPTION, [] );
+    $log  = is_array( $log ) ? $log : [];
+    array_unshift( $log, [
+        'blijver'  => $blijver,
+        'weg'      => $weg,
+        'naam'     => $naam,
+        'lessen'   => count( $overzicht['lessen_mee'] ),
+        'aanwezig' => $overzicht['aanwezig_mee'],
+        'botsing'  => count( $overzicht['aanwezig_botst'] ),
+        'notities' => $overzicht['notities'],
+        'velden'   => array_keys( $data ),
+        'door'     => get_current_user_id(),
+        'op'       => current_time( 'mysql' ),
+    ] );
+    update_option( ARRAHMA_SAMENVOEG_LOG_OPTION, array_slice( $log, 0, ARRAHMA_SAMENVOEG_LOG_MAX ), false );
+
+    return [ true, $naam . ' samengevoegd: #' . $weg . ' is opgegaan in #' . $blijver . '.' ];
+}
+
+add_action( 'admin_menu', function () {
+    add_submenu_page( 'arrahma-inschrijvingen', 'Dubbele leerlingen', 'Dubbele leerlingen', 'manage_options', 'arrahma-dubbel', 'arrahma_dubbel_page' );
+}, 21 );
+
+add_action( 'admin_init', 'arrahma_dubbel_post' );
+
+/** POST op het dubbelen-scherm: samenvoegen of "geen dubbele". PRG met een melding. */
+function arrahma_dubbel_post(): void {
+    if ( ! isset( $_POST['arrahma_dubbel_actie'] ) || ! current_user_can( 'manage_options' ) ) return;
+    if ( sanitize_key( wp_unslash( $_GET['page'] ?? '' ) ) !== 'arrahma-dubbel' ) return;
+    check_admin_referer( 'arrahma_dubbel' );
+
+    $actie   = sanitize_key( wp_unslash( $_POST['arrahma_dubbel_actie'] ) );
+    $blijver = absint( $_POST['blijver'] ?? 0 );
+    $weg     = absint( $_POST['weg'] ?? 0 );
+    $terug   = admin_url( 'admin.php?page=arrahma-dubbel' );
+
+    if ( $actie === 'samenvoegen' ) {
+        if ( empty( $_POST['bevestig'] ) ) {
+            $melding = [ false, 'Vink eerst aan dat je het overzicht hebt gecontroleerd.' ];
+            $terug   = add_query_arg( 'paar', $blijver . '-' . $weg, $terug );
+        } else {
+            $keuzes    = isset( $_POST['veld'] ) && is_array( $_POST['veld'] ) ? wp_unslash( $_POST['veld'] ) : [];
+            $overnemen = [];
+            foreach ( array_keys( arrahma_persoonsvelden() ) as $veld ) {
+                if ( ( $keuzes[ $veld ] ?? '' ) === 'weg' ) $overnemen[] = $veld;
+            }
+            $melding = arrahma_samenvoegen( $blijver, $weg, $overnemen );
+            if ( ! $melding[0] ) $terug = add_query_arg( 'paar', $blijver . '-' . $weg, $terug );
+        }
+    } elseif ( $actie === 'geen_dubbel' && $blijver > 0 && $weg > 0 && $blijver !== $weg ) {
+        $lijst = arrahma_geen_dubbel();
+        $lijst[ arrahma_paar_sleutel( $blijver, $weg ) ] = [ 'door' => get_current_user_id(), 'op' => current_time( 'mysql' ) ];
+        update_option( ARRAHMA_GEEN_DUBBEL_OPTION, $lijst, false );
+        $melding = [ true, 'Gemarkeerd als twee verschillende leerlingen; dit paar wordt niet meer voorgesteld.' ];
+    } else {
+        $melding = [ false, 'Onbekende actie.' ];
+    }
+
+    set_transient( 'arrahma_dubbel_melding_' . get_current_user_id(), $melding, 60 );
+    wp_safe_redirect( $terug );
+    exit;
+}
+
+/** Korte omschrijving van een leerlingrij voor de lijst: lessen en inschrijfdatum. */
+function arrahma_dubbel_samenvatting( int $id ): string {
+    global $wpdb;
+    $rij = $wpdb->get_row( $wpdb->prepare( "SELECT datum_inschrijving FROM {$wpdb->prefix}" . ARRAHMA_TABLE . " WHERE id = %d", $id ) );
+    $lessen = array_map( function ( $d ) {
+        return arrahma_roster_label( (string) $d['rooster'] )
+            . ( in_array( $d['status'], arrahma_inactieve_statussen(), true ) ? ' (' . arrahma_status_label( (string) $d['status'] ) . ')' : '' );
+    }, arrahma_deelnames_van( $id ) );
+    return '#' . $id . ' · ingeschreven ' . ( $rij ? arrahma_format_date( substr( (string) $rij->datum_inschrijving, 0, 10 ) ) : '?' )
+        . ' · ' . ( $lessen ? implode( '; ', $lessen ) : 'geen les' );
+}
+
+/** Een veldwaarde leesbaar voor het vergelijkscherm. */
+function arrahma_dubbel_waarde( string $veld, $waarde ): string {
+    if ( $veld === 'cp_anders' )     return $waarde ? 'Ja' : 'Nee';
+    if ( $veld === 'betaalwijze' )   return (string) $waarde === '' ? '' : arrahma_betaalwijze_label( (string) $waarde );
+    if ( $veld === 'geboortedatum' ) return arrahma_lege_datum( $waarde ) ? '' : arrahma_format_date( (string) $waarde );
+    return trim( (string) $waarde );
+}
+
+function arrahma_dubbel_page(): void {
+    if ( ! current_user_can( 'manage_options' ) ) return;
+
+    $sleutel = 'arrahma_dubbel_melding_' . get_current_user_id();
+    $melding = get_transient( $sleutel );
+    if ( is_array( $melding ) ) delete_transient( $sleutel );
+
+    echo '<div class="wrap"><h1>Dubbele leerlingen</h1>';
+    if ( is_array( $melding ) ) {
+        echo '<div class="notice notice-' . ( $melding[0] ? 'success' : 'error' ) . ' is-dismissible"><p>' . esc_html( $melding[1] ) . '</p></div>';
+    }
+
+    $paar = sanitize_text_field( wp_unslash( $_GET['paar'] ?? '' ) );
+    if ( $paar === '' && isset( $_GET['a'], $_GET['b'] ) ) {
+        $paar = absint( $_GET['a'] ) . '-' . absint( $_GET['b'] );     // handmatig vergelijken
+    }
+    if ( preg_match( '/^(\d+)-(\d+)$/', $paar, $m ) && $m[1] !== $m[2] && (int) $m[1] > 0 && (int) $m[2] > 0 ) {
+        arrahma_dubbel_paar_scherm( (int) $m[1], (int) $m[2] );
+    } else {
+        arrahma_dubbel_lijst();
+    }
+    echo '</div>';
+}
+
+function arrahma_dubbel_lijst(): void {
+    $kaart  = 'background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1rem 1.25rem;margin:1rem 0;max-width:980px';
+    $paren  = arrahma_dubbel_kandidaten();
+    $basis  = admin_url( 'admin.php?page=arrahma-dubbel' );
+
+    echo '<p style="color:#666;max-width:760px">Wie een tweede les volgde, werd vroeger een tweede keer ingeschreven. Hier staan de '
+        . 'inschrijvingen die waarschijnlijk dezelfde persoon zijn: <strong>dezelfde voor- en achternaam én dezelfde geboortedatum</strong>, '
+        . 'of — als een geboortedatum ontbreekt — dezelfde naam met hetzelfde e-mailadres of telefoonnummer. '
+        . 'Samenvoegen gebeurt alleen als jij het per paar bevestigt, en kan niet ongedaan worden gemaakt.</p>';
+
+    echo '<div style="' . $kaart . '">';
+    if ( ! $paren ) {
+        echo '<p style="margin:0"><strong>Geen dubbele leerlingen gevonden.</strong> Mis je er een, bijvoorbeeld door een tikfout in de naam? '
+            . 'Vergelijk ze dan hieronder handmatig.</p>';
+    } else {
+        echo '<table class="widefat striped" style="border:0"><thead><tr><th>Leerling</th><th>Inschrijvingen</th><th>Waarom</th><th></th></tr></thead><tbody>';
+        foreach ( $paren as $p ) {
+            global $wpdb;
+            $naam = (string) $wpdb->get_var( $wpdb->prepare(
+                "SELECT CONCAT(voornaam, ' ', achternaam) FROM {$wpdb->prefix}" . ARRAHMA_TABLE . " WHERE id = %d", $p['a']
+            ) );
+            echo '<tr><td><strong>' . esc_html( $naam ) . '</strong></td>'
+                . '<td>' . esc_html( arrahma_dubbel_samenvatting( $p['a'] ) ) . '<br>' . esc_html( arrahma_dubbel_samenvatting( $p['b'] ) ) . '</td>'
+                . '<td style="color:#555">' . esc_html( $p['reden'] ) . '</td>'
+                . '<td style="white-space:nowrap;text-align:right">'
+                . '<a class="button button-primary" href="' . esc_url( add_query_arg( 'paar', $p['a'] . '-' . $p['b'], $basis ) ) . '">Vergelijken</a></td></tr>';
+        }
+        echo '</tbody></table>';
+    }
+    echo '</div>';
+
+    echo '<div style="' . $kaart . '"><h2 style="margin-top:0;font-size:1.05rem">Handmatig vergelijken</h2>'
+        . '<form method="get" action="' . esc_url( admin_url( 'admin.php' ) ) . '" style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">'
+        . '<input type="hidden" name="page" value="arrahma-dubbel">'
+        . '<label>Inschrijving # <input type="number" min="1" name="a" required style="width:7rem"></label>'
+        . '<label>en # <input type="number" min="1" name="b" required style="width:7rem"></label>'
+        . '<button class="button">Vergelijken</button></form>'
+        . '<p class="description">Het nummer staat in het overzicht van de inschrijvingen, in de kolom #.</p></div>';
+
+    $log = get_option( ARRAHMA_SAMENVOEG_LOG_OPTION, [] );
+    if ( is_array( $log ) && $log ) {
+        echo '<div style="' . $kaart . '"><h2 style="margin-top:0;font-size:1.05rem">Eerder samengevoegd</h2><table class="widefat striped" style="border:0"><tbody>';
+        foreach ( array_slice( $log, 0, 20 ) as $r ) {
+            $door = get_userdata( (int) ( $r['door'] ?? 0 ) );
+            echo '<tr><td>' . esc_html( (string) ( $r['op'] ?? '' ) ) . '</td><td><strong>' . esc_html( (string) ( $r['naam'] ?? '' ) ) . '</strong></td>'
+                . '<td>#' . (int) ( $r['weg'] ?? 0 ) . ' → #' . (int) ( $r['blijver'] ?? 0 ) . '</td>'
+                . '<td style="color:#555">' . (int) ( $r['lessen'] ?? 0 ) . ' les(sen), ' . (int) ( $r['aanwezig'] ?? 0 ) . ' aanwezigheidsregels, '
+                . (int) ( $r['notities'] ?? 0 ) . ' notities verhuisd' . ( ! empty( $r['botsing'] ) ? ', ' . (int) $r['botsing'] . ' dubbele regels vervallen' : '' ) . '</td>'
+                . '<td>' . esc_html( $door ? $door->display_name : '' ) . '</td></tr>';
+        }
+        echo '</tbody></table></div>';
+    }
+}
+
+/** Het vergelijkscherm voor één paar: $blijver blijft bestaan, $weg gaat erin op. */
+function arrahma_dubbel_paar_scherm( int $blijver, int $weg ): void {
+    global $wpdb;
+    $l     = $wpdb->prefix . ARRAHMA_TABLE;
+    $basis = admin_url( 'admin.php?page=arrahma-dubbel' );
+    $kaart = 'background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1rem 1.25rem;margin:1rem 0;max-width:980px';
+
+    $rb = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$l} WHERE id = %d", $blijver ), ARRAY_A );
+    $rw = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$l} WHERE id = %d", $weg ), ARRAY_A );
+    echo '<p><a href="' . esc_url( $basis ) . '">← Terug naar de lijst</a></p>';
+    if ( ! $rb || ! $rw ) {
+        echo '<div class="notice notice-warning"><p>Een van beide inschrijvingen bestaat niet (meer). Misschien is dit paar al samengevoegd.</p></div>';
+        return;
+    }
+
+    $ov    = arrahma_samenvoeg_overzicht( $blijver, $weg );
+    $wissel = add_query_arg( 'paar', $weg . '-' . $blijver, $basis );
+
+    echo '<h2 style="margin-bottom:.25rem">' . esc_html( trim( $rb['voornaam'] . ' ' . $rb['achternaam'] ) ) . '</h2>'
+        . '<p style="margin-top:0;color:#555">#' . $blijver . ' blijft bestaan, #' . $weg . ' gaat erin op. '
+        . '<a href="' . esc_url( $wissel ) . '">Andersom: laat #' . $weg . ' blijven</a></p>';
+
+    echo '<form method="post">' . wp_nonce_field( 'arrahma_dubbel', '_wpnonce', true, false )
+        . '<input type="hidden" name="arrahma_dubbel_actie" value="samenvoegen">'
+        . '<input type="hidden" name="blijver" value="' . $blijver . '"><input type="hidden" name="weg" value="' . $weg . '">';
+
+    echo '<div style="' . $kaart . '"><table class="widefat" style="border:0"><thead><tr><th style="width:190px"></th>'
+        . '<th>#' . $blijver . ' <span style="color:#2e7d32;font-weight:400">· blijft</span></th>'
+        . '<th>#' . $weg . ' <span style="color:#a06800;font-weight:400">· gaat erin op</span></th></tr></thead><tbody>';
+
+    $verschillen = 0;
+    foreach ( arrahma_persoonsvelden() as $veld => $label ) {
+        $vb = arrahma_dubbel_waarde( $veld, $rb[ $veld ] ?? '' );
+        $vw = arrahma_dubbel_waarde( $veld, $rw[ $veld ] ?? '' );
+        if ( $vb === $vw ) {
+            if ( $vb === '' ) continue;
+            echo '<tr style="color:#777"><th scope="row" style="font-weight:400">' . esc_html( $label ) . '</th>'
+                . '<td colspan="2">' . esc_html( $vb ) . '</td></tr>';
+            continue;
+        }
+        $verschillen++;
+        // Voorstel: de waarde van de blijver, tenzij die leeg is en de andere niet — dan vul je het gat.
+        $kies_weg = ( $vb === '' && $vw !== '' );
+        echo '<tr style="background:#fff8e6"><th scope="row">' . esc_html( $label ) . '</th>'
+            . '<td><label><input type="radio" name="veld[' . esc_attr( $veld ) . ']" value="blijver"' . checked( ! $kies_weg, true, false ) . '> '
+            . ( $vb === '' ? '<em style="color:#999">leeg</em>' : esc_html( $vb ) ) . '</label></td>'
+            . '<td><label><input type="radio" name="veld[' . esc_attr( $veld ) . ']" value="weg"' . checked( $kies_weg, true, false ) . '> '
+            . ( $vw === '' ? '<em style="color:#999">leeg</em>' : esc_html( $vw ) ) . '</label></td></tr>';
+    }
+
+    $lessen = function ( int $id ): string {
+        $uit = [];
+        foreach ( arrahma_deelnames_van( $id ) as $d ) {
+            $klas  = arrahma_klassen_van_slot( (string) $d['rooster'] )[ (string) $d['klas'] ] ?? '';
+            $uit[] = esc_html( arrahma_roster_label( (string) $d['rooster'] ) )
+                . ' <span style="color:#777">· ' . esc_html( arrahma_status_label( (string) $d['status'] ) )
+                . ( $klas !== '' ? ' · ' . esc_html( $klas ) : '' ) . '</span>';
+        }
+        return $uit ? implode( '<br>', $uit ) : '<em style="color:#999">geen les</em>';
+    };
+    $tel = function ( string $tabel, int $id ) use ( $wpdb ): int {
+        return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->prefix}{$tabel} WHERE inschrijving_id = %d", $id ) );
+    };
+    echo '<tr><th scope="row">Lessen</th><td>' . $lessen( $blijver ) . '</td><td>' . $lessen( $weg ) . '</td></tr>'
+        . '<tr><th scope="row">Aanwezigheidsregels</th><td>' . $tel( ARRAHMA_AANWEZIG_TABLE, $blijver ) . '</td><td>' . $tel( ARRAHMA_AANWEZIG_TABLE, $weg ) . '</td></tr>'
+        . '<tr><th scope="row">Notities</th><td>' . $tel( ARRAHMA_NOTITIE_TABLE, $blijver ) . '</td><td>' . $tel( ARRAHMA_NOTITIE_TABLE, $weg ) . '</td></tr>'
+        . '<tr><th scope="row">Ingeschreven op</th><td>' . esc_html( (string) $rb['datum_inschrijving'] ) . '</td><td>' . esc_html( (string) $rw['datum_inschrijving'] ) . '</td></tr>';
+    echo '</tbody></table>';
+    if ( $verschillen ) {
+        echo '<p class="description" style="margin:.75rem 0 0">Bij de gele regels kies je welke waarde blijft. '
+            . 'Voorgesteld is de waarde van #' . $blijver . ', behalve waar die leeg is.</p>';
+    }
+    echo '</div>';
+
+    // Wat er precies gebeurt — vóór de knop, niet erna.
+    echo '<div style="' . $kaart . ';border-color:#efd4a0;background:#fffbf2"><h3 style="margin-top:0">Wat er gebeurt</h3><ul style="list-style:disc;margin-left:1.25rem">';
+    foreach ( $ov['lessen_mee'] as $d ) {
+        echo '<li>De les <strong>' . esc_html( arrahma_roster_label( (string) $d['rooster'] ) ) . '</strong> gaat mee naar #' . $blijver . ', met niveau, klas en status.</li>';
+    }
+    foreach ( $ov['lessen_dubbel'] as $d ) {
+        echo '<li>Allebei volgen ze <strong>' . esc_html( arrahma_roster_label( (string) $d['rooster'] ) ) . '</strong>: de inschrijving van #' . $blijver
+            . ' voor die les blijft, die van #' . $weg . ' (' . esc_html( arrahma_status_label( (string) $d['status'] ) ) . ') vervalt.</li>';
+    }
+    echo '<li>' . (int) $ov['aanwezig_mee'] . ' aanwezigheidsregel(s) gaan mee.</li>';
+    if ( $ov['aanwezig_botst'] ) {
+        $data = array_map( function ( $s ) {
+            [ $rooster, $datum ] = explode( '|', $s );
+            return arrahma_format_date( $datum ) . ' (' . arrahma_roster_label( $rooster ) . ')';
+        }, $ov['aanwezig_botst'] );
+        echo '<li><strong>' . count( $ov['aanwezig_botst'] ) . ' les(sen) staan bij allebei ingevuld</strong>; daar blijft de aanwezigheid van #'
+            . $blijver . ' staan en vervalt die van #' . $weg . ': ' . esc_html( implode( ', ', $data ) ) . '.</li>';
+    }
+    echo '<li>' . (int) $ov['notities'] . ' notitie(s) gaan mee.</li>'
+        . '<li>Inschrijving #' . $weg . ' wordt daarna verwijderd. <strong>Dit kan niet ongedaan worden gemaakt.</strong></li></ul>';
+
+    echo '<p><label><input type="checkbox" name="bevestig" value="1" required> Ik heb dit gecontroleerd: dit is dezelfde persoon.</label></p>'
+        . '<p><button class="button button-primary">Samenvoegen</button></p></div></form>';
+
+    echo '<form method="post" style="max-width:980px">' . wp_nonce_field( 'arrahma_dubbel', '_wpnonce', true, false )
+        . '<input type="hidden" name="arrahma_dubbel_actie" value="geen_dubbel">'
+        . '<input type="hidden" name="blijver" value="' . $blijver . '"><input type="hidden" name="weg" value="' . $weg . '">'
+        . '<p style="color:#555">Toch twee verschillende personen? <button class="button-link">Markeer als geen dubbele</button> — dan wordt dit paar niet meer voorgesteld.</p></form>';
 }
 
 // ── Beheer: klassen, lesrooster en docenten ──────────────────

@@ -139,8 +139,34 @@ mee: die hingen al aan `inschrijving_id`, en de aanwezigheidstabel droeg zelf al
   de eenheid waar de docent naar kijkt (`data-eenheid` op de presentielijst) en wordt getoetst tegen
   de deelnames. Hetzelfde voor het afmeldformulier, dat nu zijn rooster meestuurt.
 
-Wat hierna nog komt: het samenvoegen van bestaande dubbele leerlingen, en de schermen waarin een
-leerling meerdere lessen tegelijk toont en je er lessen bij kunt zetten.
+Wat hierna nog komt: de schermen waarin een leerling meerdere lessen tegelijk toont en je er
+lessen bij kunt zetten (fase 3).
+
+### Dubbele leerlingen samenvoegen (1.31.0, fase 2)
+
+Scherm *Inschrijvingen → Dubbele leerlingen*, alleen voor beheerders. De plugin stelt voor, het
+bestuur beslist per paar; er wordt nooit automatisch samengevoegd.
+
+- **Voorstellen** (`arrahma_dubbel_kandidaten()`): dezelfde voor- en achternaam (genormaliseerd met
+  `arrahma_klasnaam_sleutel()`, dus los van hoofdletters en dubbele spaties) én dezelfde
+  geboortedatum. Ontbreekt de geboortedatum bij één van beide, dan dezelfde naam plus hetzelfde
+  e-mailadres of telefoonnummer (`arrahma_telefoon_sleutel()`: alleen cijfers, +31 als 0). Twee
+  verschillende geboortedata sluiten een paar altijd uit. Broertjes en zusjes delen het e-mailadres
+  van de ouder, maar niet hun voornaam, dus die vallen buiten de voorstellen.
+- **Handmatig vergelijken** met twee inschrijvingsnummers vangt paren op die de strenge regel mist,
+  bijvoorbeeld door een tikfout in de naam.
+- **Vergelijkscherm**: per persoonsveld (`arrahma_persoonsvelden()`) de twee waarden naast elkaar;
+  bij verschil kies je welke blijft. Voorstel: de waarde van de blijvende inschrijving, behalve waar
+  die leeg is. De oudste inschrijving blijft standaard bestaan; *Andersom* draait dat om.
+- **Wat er gebeurt** staat vóór de knop (`arrahma_samenvoeg_overzicht()`): welke lessen meegaan,
+  welke les ze allebei volgen (dan blijft die van de blijver en vervalt de andere), hoeveel
+  aanwezigheidsregels en notities meegaan, en op welke dagen ze allebei ingevuld stonden — daar
+  blijft de aanwezigheid van de blijver staan. Samenvoegen vraagt een vinkje en is onomkeerbaar.
+- **Samenvoegen** (`arrahma_samenvoegen()`): in een transactie eerst de gekozen velden, dan
+  deelnames, aanwezigheid en notities verhuizen, en pas als laatste de opgeslorpte leerlingrij weg.
+  Elke samenvoeging komt in `arrahma_samenvoeg_log` (wie, wanneer, wat er verhuisde).
+- **Geen dubbele**: een paar dat twee verschillende personen blijkt, markeer je in
+  `arrahma_geen_dubbel`; het wordt dan niet meer voorgesteld.
 
 ### Vooraf afmelden (1.29.0)
 
