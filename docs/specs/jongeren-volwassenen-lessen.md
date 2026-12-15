@@ -49,6 +49,34 @@ Dit is **bewust geen beveiliging** — het zorgt er alleen voor dat de groep nie
 formulier staat. Wie de link heeft (of doorstuurt) kan inschrijven; de sleutel is te raden. Dat is de
 afgesproken afweging: de niveautoets gaat vooraf, de link is de uitkomst daarvan, niet de poort.
 
+### Toegangscodes en deelpagina (1.33.0)
+
+De sleutel was te raden (`_n4_zo` → `_n5_zo`), dus staat er sinds 1.33.0 een **willekeurige code per
+groep** in de link: `?toegang=k7q2m9x4ra3d` (12 tekens, zonder 0/o en 1/l/i). Gevolgen:
+
+- **De groepsnaam ontgrendelt een `op_uitnodiging`-groep niet meer.** Oude links als
+  `?toegang=br_volw_n5_zo` tonen de groep niet meer; deel de nieuwe link uit. Een *open* groep mag nog
+  wel met zijn naam (`?toegang=ma_wo`): dat zet alleen de rest op slot, dus die links blijven werken.
+- **De server zet de codes om** (`arrahma_toegang_slots()`) en geeft het formulier alleen de
+  ontgrendelde lesmomenten mee (`ARRAHMA_FORM.toegang`). Er staat dus nergens een code in de pagina.
+- **De server dwingt het af.** Het formulier stuurt `toegang` mee; een inzending voor een
+  `op_uitnodiging`-groep zonder de juiste code krijgt `slot_closed` (409), los én bulk
+  (`arrahma_slot_open_voor()`).
+- **Nieuwe link** per groep onder *Instellingen → Toegangslinks*: de oude code werkt daarna niet meer.
+  Codes staan in de optie `arrahma_toegang_codes` en worden aangemaakt zodra ze nodig zijn.
+
+**Deelpagina.** Eén openbare maar geheime pagina, `/?arrahma_links=<32 tekens>`, met de toegangslinks
+die het bestuur aanvinkt, elk met een kopieerknop. Bedoeld voor wie de links vaak doorgeeft, zodat het
+bestuur ze niet telkens zelf hoeft op te zoeken.
+
+- Aan, uit en *Nieuw adres* onder *Instellingen → Toegangslinks*; optie `arrahma_deelpagina`
+  (`token`, `slots`). Een leeg token betekent: uit.
+- Met een fout of leeg token gebeurt er niets bijzonders (de gewone site), dus het adres verraadt niet
+  dat de pagina bestaat. Vergelijking met `hash_equals()`.
+- Headers: `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy: no-referrer`, geen cache.
+- Alleen groepen die nu `op_uitnodiging` zijn en aanmeldingen aannemen staan erop; zet het bestuur een
+  groep open of dicht, dan verdwijnt hij vanzelf. Geen leerlinggegevens op de pagina.
+
 **Toegangslink-modus: de rest gaat op slot.** Ontgrendelt de link minstens één lesmoment, dan staat het
 formulier in linkmodus en wordt álles wat niet in de link zit vergrendeld — zichtbaar maar grijs
 (`opacity .55`), niet aanklikbaar, met een neutraal grijs badge **"Vergrendeld"** (`.lock-badge`,

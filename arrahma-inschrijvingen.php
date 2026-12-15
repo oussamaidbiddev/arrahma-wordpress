@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.32.0
+ * Version:     1.33.0
  * Author:      Vereniging Arrahma
  */
 
@@ -21,7 +21,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.32.0' );
+define( 'ARRAHMA_VERSION',     '1.33.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -61,10 +61,18 @@ define( 'ARRAHMA_STARTDATA_OPTION',      'arrahma_startdata' );
 // Zo lang mag een startdatum zijn; het is vrije tekst ("maandag 5 oktober 2026", "in de week van 6 oktober").
 define( 'ARRAHMA_STARTDATUM_MAX', 80 );
 
-// Lesgroepen met status 'op_uitnodiging' verschijnen alleen als de bezoeker hun sleutel
-// meekrijgt in de URL: ?toegang=br_volw_n5_zo (meerdere gescheiden door komma's).
-// Bewust géén beveiliging — wie de link heeft, mag inschrijven.
-define( 'ARRAHMA_TOEGANG_PARAM', 'toegang' );
+// Lesgroepen met status 'op_uitnodiging' verschijnen alleen als de bezoeker hun toegangscode
+// meekrijgt in de URL: ?toegang=k7q2m9x4ra3d (meerdere gescheiden door komma's). Sinds 1.33.0 is
+// dat een willekeurige code per groep, niet meer de groepsnaam: die was te raden.
+define( 'ARRAHMA_TOEGANG_PARAM',        'toegang' );
+define( 'ARRAHMA_TOEGANG_CODES_OPTION', 'arrahma_toegang_codes' );
+define( 'ARRAHMA_TOEGANG_CODE_LENGTE',  12 );
+
+// Deelpagina: één geheime, openbare pagina met de toegangslinks die het bestuur erop zet.
+// Bereikbaar via ?arrahma_links=<token>; zonder geldig token gebeurt er niets bijzonders.
+define( 'ARRAHMA_DEELPAGINA_OPTION',    'arrahma_deelpagina' );
+define( 'ARRAHMA_DEELPAGINA_PARAM',     'arrahma_links' );
+define( 'ARRAHMA_DEELPAGINA_LENGTE',    32 );
 
 // Ouderavond-uitnodiging: prefill-doelvelden op het Google Form (zie docs/wayfinder/tickets/parent-meeting-emails/01-create-google-form.md)
 define( 'ARRAHMA_OUDERAVOND_FORM_ID',     '1FAIpQLSflfMJHypxN8eccuTc5ScD-UWaqzG941QJ2rvTKD-iK5l-q2g' );
@@ -691,6 +699,83 @@ function arrahma_slot_accepts_signups( string $key ): bool {
     return in_array( arrahma_slot_status_for( $key ), [ 'open', 'op_uitnodiging' ], true );
 }
 
+// ── Toegangscodes ────────────────────────────────────────────
+
+/** Een willekeurige code zonder tekens die op elkaar lijken (geen 0/o, 1/l/i). */
+function arrahma_nieuwe_code( int $lengte ): string {
+    $tekens = 'abcdefghjkmnpqrstuvwxyz23456789';
+    $code   = '';
+    for ( $i = 0; $i < $lengte; $i++ ) {
+        $code .= $tekens[ random_int( 0, strlen( $tekens ) - 1 ) ];
+    }
+    return $code;
+}
+
+/** Toegangscode per lesmoment: [ sleutel => code ]. */
+function arrahma_toegang_codes(): array {
+    $codes = get_option( ARRAHMA_TOEGANG_CODES_OPTION, [] );
+    return is_array( $codes ) ? $codes : [];
+}
+
+/** De code van dit lesmoment; de eerste keer wordt hij aangemaakt. */
+function arrahma_toegang_code( string $slot ): string {
+    $code = arrahma_toegang_codes()[ $slot ] ?? '';
+    return is_string( $code ) && $code !== '' ? $code : arrahma_vernieuw_toegang_code( $slot );
+}
+
+/** Nieuwe code voor dit lesmoment. De oude link werkt daarna niet meer. */
+function arrahma_vernieuw_toegang_code( string $slot ): string {
+    $code = arrahma_nieuwe_code( ARRAHMA_TOEGANG_CODE_LENGTE );
+    update_option( ARRAHMA_TOEGANG_CODES_OPTION, [ $slot => $code ] + arrahma_toegang_codes(), false );
+    return $code;
+}
+
+/** De volledige toegangslink: het adres van de inschrijfpagina met de code erachter. */
+function arrahma_toegang_link( string $slot ): string {
+    return add_query_arg( ARRAHMA_TOEGANG_PARAM, arrahma_toegang_code( $slot ), arrahma_inschrijfpagina_url() );
+}
+
+/** Adres van de pagina met het inschrijfformulier; de homepage als die er (nog) niet is. */
+function arrahma_inschrijfpagina_url(): string {
+    global $wpdb;
+    $id = (int) $wpdb->get_var(
+        "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'page' AND post_status = 'publish'
+         AND post_content LIKE '%[arrahma\\_inschrijven%' ORDER BY ID LIMIT 1"
+    );
+    return $id ? (string) get_permalink( $id ) : home_url( '/' );
+}
+
+/**
+ * Welke lesmomenten ontgrendelt de waarde van ?toegang=?
+ *
+ * Een groep "alleen via link" gaat alleen open met zijn eigen code. Een open groep mag ook met
+ * zijn naam (?toegang=ma_wo): dat zet alleen de rest op slot en ontgrendelt niets, dus oude
+ * links van die soort blijven werken.
+ */
+function arrahma_toegang_slots( string $ruw ): array {
+    $codes = arrahma_toegang_codes();
+    $slots = [];
+    foreach ( array_filter( array_map( 'trim', explode( ',', $ruw ) ) ) as $waarde ) {
+        foreach ( $codes as $slot => $code ) {
+            if ( is_string( $code ) && $code !== '' && hash_equals( $code, $waarde ) ) $slots[] = (string) $slot;
+        }
+        if ( isset( arrahma_roster_labels()[ $waarde ] ) && arrahma_slot_status_for( $waarde ) === 'open' ) $slots[] = $waarde;
+    }
+    return array_values( array_unique( array_filter( $slots, 'arrahma_slot_accepts_signups' ) ) );
+}
+
+/** Mag deze aanmelding op dit lesmoment? Een groep "alleen via link" vraagt de juiste code. */
+function arrahma_slot_open_voor( string $slot, string $toegang ): bool {
+    if ( ! arrahma_slot_accepts_signups( $slot ) ) return false;
+    if ( arrahma_slot_status_for( $slot ) !== 'op_uitnodiging' ) return true;
+    return in_array( $slot, arrahma_toegang_slots( $toegang ), true );
+}
+
+/** De waarde van ?toegang= uit de huidige aanvraag, of uit een meegestuurd veld. */
+function arrahma_toegang_waarde( $ruw ): string {
+    return is_string( $ruw ) ? sanitize_text_field( wp_unslash( $ruw ) ) : '';
+}
+
 function arrahma_betaalwijze_labels(): array {
     return [
         'maandelijks' => 'Maandelijks',
@@ -900,7 +985,7 @@ function arrahma_handle_submission( WP_REST_Request $request ) {
 
     // ── Capaciteitscontrole (race-conditie: iemand anders kan het tijdslot inmiddels hebben volgemaakt)
     // ── Is dit lesblok/lesgroep überhaupt open voor inschrijving?
-    if ( $insert['rooster'] !== '' && ! arrahma_slot_accepts_signups( $insert['rooster'] ) ) {
+    if ( $insert['rooster'] !== '' && ! arrahma_slot_open_voor( $insert['rooster'], arrahma_toegang_waarde( $data['toegang'] ?? '' ) ) ) {
         return new WP_Error( 'slot_closed', 'Voor deze groep is de inschrijving gesloten. Kies een andere groep.', [
             'status'  => 409,
             'rooster' => $insert['rooster'],
@@ -984,7 +1069,7 @@ function arrahma_handle_bulk_submission( array $data ) {
     }
     foreach ( $rooster_gevraagd as $rooster_waarde => $aantal_gevraagd ) {
         // Staat dit lesblok überhaupt open? (Dezelfde controle als bij één inschrijving.)
-        if ( ! arrahma_slot_accepts_signups( $rooster_waarde ) ) {
+        if ( ! arrahma_slot_open_voor( (string) $rooster_waarde, arrahma_toegang_waarde( $data['toegang'] ?? '' ) ) ) {
             return new WP_Error( 'slot_closed', 'Voor één of meer gekozen lesdagen is de inschrijving gesloten. Kies andere lesdagen.', [
                 'status'  => 409,
                 'rooster' => $rooster_waarde,
@@ -4352,8 +4437,7 @@ function arrahma_settings_page() {
             handig als één groep gepauzeerd is terwijl de rest gewoon open blijft. <strong>Verborgen</strong> haalt de groep helemaal van het formulier.
             <strong>Alleen via link</strong> verbergt de groep óók, behalve voor bezoekers die de toegangslink hebben —
             handig voor een groep waar je eerst voor toegelaten moet worden. Zodra je die status kiest en opslaat,
-            verschijnt hieronder het stukje dat je achter de URL van de inschrijfpagina plakt.
-            Let op: dat is géén beveiliging, iedereen mét de link kan inschrijven.
+            staat de link onder <a href="#toegangslinks">Toegangslinks</a>. Iedereen mét de link kan inschrijven.
             De site-brede schakelaar hierboven gaat vóór deze instellingen.
             <br>
             <strong>Max.</strong> is het aantal plaatsen; is dat bereikt, dan krijgt de groep automatisch het label “Vol”
@@ -4419,8 +4503,7 @@ function arrahma_settings_page() {
                       </select>
                       <?php if ( ( $slot_statuses[ $key ] ?? '' ) === 'op_uitnodiging' ) : ?>
                         <p style="margin:.5rem 0 0;font-size:.8rem;color:#666;line-height:1.5">
-                          Plak achter de URL van de inschrijfpagina:<br>
-                          <code style="user-select:all;background:#f4f6f8;padding:2px 6px;border-radius:4px">?<?= esc_html( ARRAHMA_TOEGANG_PARAM ) ?>=<?= esc_html( $key ) ?></code>
+                          De link staat onder <a href="#toegangslinks">Toegangslinks</a>, onderaan deze pagina.
                         </p>
                       <?php endif; ?>
                     </td>
@@ -4470,8 +4553,209 @@ function arrahma_settings_page() {
           <button type="submit" name="arrahma_save_settings" value="1" class="button button-primary">Instellingen opslaan</button>
         </p>
       </form>
+
+      <?php arrahma_toegang_kaart(); ?>
     </div>
     <?php
+}
+
+// ─────────────────────────────────────────────────────────────
+// TOEGANGSLINKS & DEELPAGINA
+// ─────────────────────────────────────────────────────────────
+
+/** [ 'token' => '' als de pagina uit staat, 'slots' => lesmomenten die erop staan ]. */
+function arrahma_deelpagina(): array {
+    $opgeslagen = get_option( ARRAHMA_DEELPAGINA_OPTION, [] );
+    if ( ! is_array( $opgeslagen ) ) $opgeslagen = [];
+    return [
+        'token' => is_string( $opgeslagen['token'] ?? null ) ? $opgeslagen['token'] : '',
+        'slots' => array_values( array_filter( (array) ( $opgeslagen['slots'] ?? [] ), 'is_string' ) ),
+    ];
+}
+
+function arrahma_deelpagina_url( string $token ): string {
+    return add_query_arg( ARRAHMA_DEELPAGINA_PARAM, $token, home_url( '/' ) );
+}
+
+/** Lesmomenten die alleen via een link te kiezen zijn, met hun label. */
+function arrahma_uitnodiging_slots(): array {
+    $uit = [];
+    foreach ( arrahma_roster_labels() as $slot => $label ) {
+        if ( arrahma_slot_status_for( (string) $slot ) === 'op_uitnodiging' ) $uit[ (string) $slot ] = $label;
+    }
+    return $uit;
+}
+
+/** Verwerkt de knoppen van de kaart Toegangslinks; geeft de melding terug. */
+function arrahma_toegang_post(): string {
+    if ( ! isset( $_POST['arrahma_toegang_actie'], $_POST['_wpnonce'] ) ) return '';
+    if ( ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ), 'arrahma_toegang' ) ) return '';
+    if ( ! current_user_can( 'manage_options' ) ) return '';
+
+    $actie = sanitize_text_field( wp_unslash( $_POST['arrahma_toegang_actie'] ) );
+    $deel  = arrahma_deelpagina();
+
+    // De vinkjes gelden bij elke knop: zo gaat er niets verloren als je eerst iets aanvinkt.
+    $aangevinkt    = array_map( 'strval', array_keys( (array) ( $_POST['deel'] ?? [] ) ) );
+    $deel['slots'] = array_values( array_intersect( $aangevinkt, array_keys( arrahma_uitnodiging_slots() ) ) );
+    $melding       = 'Toegangslinks opgeslagen.';
+
+    if ( strpos( $actie, 'code:' ) === 0 ) {
+        $slot = substr( $actie, 5 );
+        if ( isset( arrahma_uitnodiging_slots()[ $slot ] ) ) {
+            arrahma_vernieuw_toegang_code( $slot );
+            $melding = 'Nieuwe link gemaakt voor ' . arrahma_roster_labels()[ $slot ] . '. De oude link werkt niet meer.';
+        }
+    } elseif ( $actie === 'pagina_nieuw' ) {
+        $deel['token'] = arrahma_nieuwe_code( ARRAHMA_DEELPAGINA_LENGTE );
+        $melding       = 'De deelpagina heeft een nieuw adres. Het oude adres werkt niet meer.';
+    } elseif ( $actie === 'pagina_uit' ) {
+        $deel['token'] = '';
+        $melding       = 'De deelpagina staat uit.';
+    }
+
+    update_option( ARRAHMA_DEELPAGINA_OPTION, $deel, false );
+    return $melding;
+}
+
+/** Een link om te kopiëren: alleen-lezen veld plus knop. */
+function arrahma_kopieer_veld( string $url ): string {
+    return '<span style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">'
+        . '<input type="text" readonly value="' . esc_attr( $url ) . '" onfocus="this.select()" style="flex:1;min-width:16rem;font-family:monospace;font-size:.8rem">'
+        . '<button type="button" class="button arrahma-kopieer" data-url="' . esc_attr( $url ) . '">Kopieer</button></span>';
+}
+
+/** Kaart onder Instellingen: elke toegangslink, en de deelpagina die ze verzamelt. */
+function arrahma_toegang_kaart(): void {
+    $melding = arrahma_toegang_post();
+    $slots   = arrahma_uitnodiging_slots();
+    $deel    = arrahma_deelpagina();
+    $kaart   = 'background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1.25rem 1.5rem;max-width:860px;margin-top:1.25rem';
+    ?>
+    <form method="post" id="toegangslinks" style="<?= esc_attr( $kaart ) ?>">
+      <?php wp_nonce_field( 'arrahma_toegang' ); ?>
+      <h2 style="font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:#2d3a4a;margin:0 0 .5rem">Toegangslinks</h2>
+
+      <?php if ( $melding ) : ?>
+        <div class="notice notice-success inline"><p><?= esc_html( $melding ) ?></p></div>
+      <?php endif; ?>
+
+      <p style="color:#888;font-size:.85rem;margin:0 0 1rem">
+        Elke groep met <strong>Alleen via link</strong> heeft een eigen link met een willekeurige code. Lekt een link uit,
+        maak dan een nieuwe: de oude werkt daarna niet meer. Vink aan welke links op de <strong>deelpagina</strong> staan.
+      </p>
+
+      <?php if ( ! $slots ) : ?>
+        <p style="margin:0 0 1rem">Er is nu geen groep met de status <em>Alleen via link</em>.</p>
+      <?php else : ?>
+        <table class="wp-list-table widefat striped" style="border-radius:8px;overflow:hidden;margin-bottom:1rem">
+          <thead><tr><th>Groep</th><th>Link</th><th style="width:110px">Op deelpagina</th><th style="width:110px"></th></tr></thead>
+          <tbody>
+          <?php foreach ( $slots as $slot => $label ) : ?>
+            <tr>
+              <td><strong><?= esc_html( arrahma_slot_doelgroep( $slot ) ) ?></strong><br><?= esc_html( $label ) ?></td>
+              <td><?= arrahma_kopieer_veld( arrahma_toegang_link( $slot ) ) // phpcs:ignore WordPress.Security.EscapeOutput -- al ge-escaped ?></td>
+              <td><label><input type="checkbox" name="deel[<?= esc_attr( $slot ) ?>]" value="1" <?= checked( in_array( $slot, $deel['slots'], true ), true, false ) ?>> Ja</label></td>
+              <td><button type="submit" name="arrahma_toegang_actie" value="<?= esc_attr( 'code:' . $slot ) ?>" class="button"
+                          onclick="return confirm('Nieuwe link maken? Wie de oude link heeft, kan daarmee niet meer inschrijven.')">Nieuwe link</button></td>
+            </tr>
+          <?php endforeach; ?>
+          </tbody>
+        </table>
+      <?php endif; ?>
+
+      <h3 style="font-size:.95rem;margin:1.25rem 0 .5rem">Deelpagina</h3>
+      <?php if ( $deel['token'] !== '' ) : ?>
+        <p style="color:#666;font-size:.85rem;margin:0 0 .5rem">
+          Openbaar maar geheim: wie dit adres heeft, ziet de aangevinkte links. Zoekmachines nemen de pagina niet op.
+        </p>
+        <?= arrahma_kopieer_veld( arrahma_deelpagina_url( $deel['token'] ) ) // phpcs:ignore WordPress.Security.EscapeOutput -- al ge-escaped ?>
+        <p style="margin:.75rem 0 0;display:flex;gap:.5rem;flex-wrap:wrap">
+          <button type="submit" name="arrahma_toegang_actie" value="opslaan" class="button button-primary">Opslaan</button>
+          <button type="submit" name="arrahma_toegang_actie" value="pagina_nieuw" class="button"
+                  onclick="return confirm('Nieuw adres maken? Het huidige adres van de deelpagina werkt daarna niet meer.')">Nieuw adres</button>
+          <button type="submit" name="arrahma_toegang_actie" value="pagina_uit" class="button">Uitzetten</button>
+        </p>
+      <?php else : ?>
+        <p style="color:#666;font-size:.85rem;margin:0 0 .5rem">De deelpagina staat uit.</p>
+        <p style="margin:0;display:flex;gap:.5rem;flex-wrap:wrap">
+          <button type="submit" name="arrahma_toegang_actie" value="opslaan" class="button">Opslaan</button>
+          <button type="submit" name="arrahma_toegang_actie" value="pagina_nieuw" class="button button-primary">Deelpagina aanzetten</button>
+        </p>
+      <?php endif; ?>
+    </form>
+    <script>
+      document.addEventListener('click', function (e) {
+        const knop = e.target.closest('.arrahma-kopieer');
+        if (!knop) return;
+        const klaar = () => { const t = knop.textContent; knop.textContent = 'Gekopieerd'; setTimeout(() => { knop.textContent = t; }, 1500); };
+        if (navigator.clipboard) { navigator.clipboard.writeText(knop.dataset.url).then(klaar); return; }
+        const veld = knop.previousElementSibling; veld.select(); document.execCommand('copy'); klaar();
+      });
+    </script>
+    <?php
+}
+
+/**
+ * De deelpagina zelf: alleen met het juiste token, en dan een kale pagina buiten het thema.
+ * Met een verkeerd of leeg token gebeurt er niets, dus het adres verraadt niet dat hij bestaat.
+ */
+add_action( 'template_redirect', 'arrahma_deelpagina_tonen', 1 );
+function arrahma_deelpagina_tonen(): void {
+    if ( ! isset( $_GET[ ARRAHMA_DEELPAGINA_PARAM ] ) ) return;
+    $gegeven = arrahma_toegang_waarde( $_GET[ ARRAHMA_DEELPAGINA_PARAM ] );
+    $deel    = arrahma_deelpagina();
+    if ( $deel['token'] === '' || ! hash_equals( $deel['token'], $gegeven ) ) return;
+
+    if ( ! defined( 'DONOTCACHEPAGE' ) ) define( 'DONOTCACHEPAGE', true );
+    nocache_headers();
+    header( 'Content-Type: text/html; charset=utf-8' );
+    header( 'X-Robots-Tag: noindex, nofollow' );
+    header( 'Referrer-Policy: no-referrer' );
+
+    $links = [];
+    foreach ( $deel['slots'] as $slot ) {
+        // Een groep die inmiddels open, dicht of weg is, hoort hier niet meer.
+        if ( arrahma_slot_status_for( $slot ) !== 'op_uitnodiging' || ! arrahma_slot_accepts_signups( $slot ) ) continue;
+        $links[ $slot ] = arrahma_roster_labels()[ $slot ] ?? $slot;
+    }
+
+    echo arrahma_deelpagina_html( $links ); // phpcs:ignore WordPress.Security.EscapeOutput -- ge-escaped bij het opbouwen
+    exit;
+}
+
+function arrahma_deelpagina_html( array $links ): string {
+    $items = '';
+    foreach ( $links as $slot => $label ) {
+        $url    = arrahma_toegang_link( (string) $slot );
+        $items .= '<li><p class="kop">' . esc_html( arrahma_slot_doelgroep( (string) $slot ) ) . '</p>'
+            . '<p class="groep">' . esc_html( $label ) . '</p>'
+            . '<div class="rij"><input type="text" readonly value="' . esc_attr( $url ) . '" aria-label="Link voor ' . esc_attr( $label ) . '">'
+            . '<button type="button" data-url="' . esc_attr( $url ) . '">Kopieer link</button></div></li>';
+    }
+    if ( $items === '' ) $items = '<li class="leeg">Er staan op dit moment geen links klaar.</li>';
+
+    return '<!doctype html><html lang="nl"><head><meta charset="utf-8">'
+        . '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow">'
+        . '<title>Inschrijflinks — Vereniging Arrahma</title><style>'
+        . ':root{--inkt:#272727;--leisteen:#323F44;--goud:#DB9F30;--achter:#f4f5f2}'
+        . '*{box-sizing:border-box}body{margin:0;background:var(--achter);color:var(--inkt);font:16px/1.5 "Open Sans",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:32px 16px}'
+        . 'main{max-width:640px;margin:0 auto}h1{color:var(--leisteen);font-size:1.6rem;margin:0 0 .5rem}'
+        . '.intro{margin:0 0 1.5rem;color:#555}ul{list-style:none;margin:0;padding:0;display:grid;gap:12px}'
+        . 'li{background:#fff;border-radius:16px;padding:18px 20px;box-shadow:0 1px 2px rgba(0,0,0,.05),0 8px 24px rgba(50,63,68,.08)}'
+        . '.kop{margin:0;font-size:.75rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--goud)}'
+        . '.groep{margin:.15rem 0 .75rem;font-weight:600;color:var(--leisteen)}'
+        . '.rij{display:flex;gap:8px;flex-wrap:wrap}input{flex:1;min-width:0;width:100%;font:inherit;font-size:.85rem;padding:10px 12px;border:1px solid #d5d9d4;border-radius:999px;color:#555;background:#fafbf9}'
+        . 'button{font:inherit;font-weight:600;min-height:44px;padding:0 20px;border:0;border-radius:999px;background:var(--goud);color:#272727;cursor:pointer}'
+        . 'button:focus-visible,input:focus-visible{outline:3px solid var(--leisteen);outline-offset:2px}'
+        . '.leeg{color:#666}</style></head><body><main>'
+        . '<h1>Inschrijflinks</h1><p class="intro">Kopieer de link van de groep en stuur hem naar wie zich mag inschrijven.</p>'
+        . '<ul>' . $items . '</ul></main><script>'
+        . 'document.addEventListener("click",function(e){var b=e.target.closest("button[data-url]");if(!b)return;'
+        . 'var klaar=function(){var t=b.textContent;b.textContent="Gekopieerd";setTimeout(function(){b.textContent=t},1500)};'
+        . 'if(navigator.clipboard){navigator.clipboard.writeText(b.dataset.url).then(klaar);return}'
+        . 'var v=b.previousElementSibling;v.select();document.execCommand("copy");klaar()});'
+        . '</script></body></html>';
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -5750,6 +6034,8 @@ function arrahma_form_config(): string {
         'roosterCap'       => ARRAHMA_ROOSTER_CAP,
         'groepCap'         => ARRAHMA_GROEP_CAP,
         'toegangParam'     => ARRAHMA_TOEGANG_PARAM,
+        // De server zet de codes uit de link om naar lesmomenten: zo staat geen enkele code in de pagina.
+        'toegang'          => arrahma_toegang_slots( arrahma_toegang_waarde( $_GET[ ARRAHMA_TOEGANG_PARAM ] ?? '' ) ),
         'kinderenRoosters' => array_keys( $kinderblokken ),
         'kinderenBlokken'  => $kinderblokken,
         'niveausKinderen'  => arrahma_kinderen_niveaus(),
@@ -6709,19 +6995,20 @@ function arrahma_form_js(): string {
 
   // ── Toegangslink ──
   // Lesgroepen met status 'op_uitnodiging' staan niet publiek op het formulier. Ze verschijnen
-  // alleen als hun sleutel in de URL staat: ?toegang=br_volw_n5_zo (meerdere met komma's ertussen).
-  // Bewust géén beveiliging: wie de link heeft, mag inschrijven — de server accepteert deze
-  // groepen dan ook gewoon.
+  // alleen met hun toegangscode in de URL: ?toegang=k7q2m9x4ra3d (meerdere met komma's ertussen).
+  // De server zet de codes om naar lesmomenten (CFG.toegang); de codes zelf gaan bij het
+  // verzenden mee terug, want de server laat zo'n groep alleen mét de juiste code toe.
   const TOEGANG_PARAM = CFG.toegangParam;
 
-  const toegangsCodes = (() => {
+  const TOEGANG_RUW = (() => {
     try {
-      const ruw = new URLSearchParams(window.location.search).get(TOEGANG_PARAM) || '';
-      return ruw.split(',').map(s => s.trim()).filter(Boolean);
+      return new URLSearchParams(window.location.search).get(TOEGANG_PARAM) || '';
     } catch (e) {
-      return [];
+      return '';
     }
   })();
+
+  const toegangsSlots = Array.isArray(CFG.toegang) ? CFG.toegang : [];
 
   /** Bestaat deze sleutel überhaupt? Voorkomt dat een verzonnen code als 'open' geldt. */
   function isBekendSlot(key) {
@@ -6738,7 +7025,7 @@ function arrahma_form_js(): string {
 
   /** Lesmomenten die de toegangslink daadwerkelijk ontgrendelt. */
   function ontgrendeldeSlots() {
-    return toegangsCodes.filter(code => isBekendSlot(code) && slotIsSelectable(code));
+    return toegangsSlots.filter(key => isBekendSlot(key) && slotIsSelectable(key));
   }
 
   /**
@@ -6762,7 +7049,7 @@ function arrahma_form_js(): string {
     if (!isBekendSlot(key)) return 'verborgen';
     const status = slotStatus[key] || (GROEPEN[key] || {}).standaardStatus || 'open';
     if (status === 'op_uitnodiging') {
-      return toegangsCodes.includes(key) ? 'open' : 'verborgen';
+      return toegangsSlots.includes(key) ? 'open' : 'verborgen';
     }
     return status;
   }
@@ -7701,6 +7988,7 @@ function arrahma_form_js(): string {
       betaalwijze : betaalwijze,
       akkoord  : { betaling: true, gegevens: true, voorwaarden: true },
       children : children,
+      toegang  : TOEGANG_RUW,
     };
 
     const btn = document.getElementById('submitBtnBulk');
@@ -7946,6 +8234,7 @@ function arrahma_form_js(): string {
       cp_voornaam          : cpAnders ? document.getElementById('cp_voornaam').value   : null,
       cp_achternaam        : cpAnders ? document.getElementById('cp_achternaam').value : null,
       cp_telefoon          : cpAnders ? document.getElementById('cp_telefoon').value   : null,
+      toegang              : TOEGANG_RUW,
     };
 
     try {
@@ -12842,8 +13131,8 @@ function arrahma_klassen_sectie_eigen(): void {
             . '<input type="number" name="cap" value="' . (int) arrahma_cap_for( $slot ) . '" min="' . (int) ARRAHMA_CAP_MIN . '" max="' . (int) ARRAHMA_CAP_MAX . '" step="1"></td></tr>'
             . '<tr><th scope="row"><label>Op het inschrijfformulier</label></th><td><select name="zichtbaar">'
             . arrahma_eigen_zichtbaar_opties( (string) ( $les['zichtbaar'] ?? 'nee' ) )
-            . '</select><p class="description">Met <em>alleen via een link</em> verschijnt de les pas als <code>?'
-            . esc_html( ARRAHMA_TOEGANG_PARAM ) . '=' . esc_html( $slot ) . '</code> achter het adres van de inschrijfpagina staat.</p></td></tr>'
+            . '</select><p class="description">Met <em>alleen via een link</em> verschijnt de les alleen voor wie de toegangslink heeft. '
+            . 'De link staat onder <a href="' . esc_url( admin_url( 'admin.php?page=arrahma-instellingen#toegangslinks' ) ) . '">Instellingen → Toegangslinks</a>.</p></td></tr>'
             . '<tr><th scope="row"><label>Kosten per maand</label></th><td>&euro; '
             . '<input type="text" name="prijs" value="' . esc_attr( arrahma_eigen_prijs( $slot ) > 0 ? rtrim( rtrim( number_format( arrahma_eigen_prijs( $slot ), 2, ',', '' ), '0' ), ',' ) : '' ) . '" size="8" placeholder="leeg = gratis">'
             . '<p class="description">Laat leeg voor een gratis les: dan vervallen de betaalstap, het rekeningnummer en het incasso-akkoord.</p></td></tr>'

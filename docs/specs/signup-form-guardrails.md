@@ -77,7 +77,8 @@ De stappenreeks volgt nu de keuze in stap 1 in plaats van een vaste 1–5:
 verwijzen niet meer naar vaste stapnummers.
 
 **Eigen lessen op het formulier.** Per les stelt het bestuur in: zichtbaar voor iedereen, alleen via
-een toegangslink (`?toegang=<sleutel>`, zelfde mechaniek als lesgroep Niveau 5) of helemaal niet.
+een toegangslink (`?toegang=<code>`, zelfde mechaniek als lesgroep Niveau 5; sinds 1.33.0 een
+willekeurige code per les, zie `jongeren-volwassenen-lessen.md`) of helemaal niet.
 Dat vertaalt naar de bestaande slotstatussen `open` / `op_uitnodiging` / `verborgen`, dus de
 bestaande grendels (`arrahma_slot_accepts_signups()`) gelden onveranderd. Zichtbare lessen komen als
 extra kaarten onder de vijf doelgroepen (`renderEigenLessen()`), met waarde `eigen:<sleutel>`.
