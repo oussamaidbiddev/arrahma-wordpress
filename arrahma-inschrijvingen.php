@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Arrahma Inschrijvingen
  * Description: Slaat lesaanmeldingen op in de database en toont ze in een overzichtspagina met CSV-export.
- * Version:     1.33.0
+ * Version:     1.34.0
  * Author:      Vereniging Arrahma
  */
 
@@ -21,7 +21,7 @@ define( 'ARRAHMA_LOG_TABLE',   'arrahma_email_log' );
 // Aantal e-mails per HTTP-verzoek tijdens het verzenden. Klein genoeg om ruim binnen een
 // krappe max_execution_time (30s) te blijven, ook als een SMTP-verbinding traag is.
 define( 'ARRAHMA_BATCH_SIZE',  10 );
-define( 'ARRAHMA_VERSION',     '1.33.0' );
+define( 'ARRAHMA_VERSION',     '1.34.0' );
 
 // Standaardcapaciteit. De capaciteit is per lesblok/lesgroep in te stellen via
 // Inschrijvingen → Instellingen; deze waarden gelden zolang daar niets is opgeslagen.
@@ -36,6 +36,12 @@ const ARRAHMA_CAP_MAX = 999;
 // Staan inschrijvingen open? 'open' toont het formulier, 'gesloten' toont een bericht.
 define( 'ARRAHMA_FORM_MODE_OPTION',      'arrahma_form_mode' );
 define( 'ARRAHMA_CLOSED_MESSAGE_OPTION', 'arrahma_closed_message' );
+// Aan: ook kinderen die pas volgend kalenderjaar 6 worden, kunnen zich inschrijven.
+define( 'ARRAHMA_KINDEREN_VOLGEND_JAAR_OPTION', 'arrahma_kinderen_volgend_jaar' );
+define( 'ARRAHMA_KINDEREN_MIN_LEEFTIJD', 6 );
+define( 'ARRAHMA_KINDEREN_MAX_LEEFTIJD', 11 );
+// Kinderniveaus die dicht staan voor nieuwe inschrijvingen; leeg = alle niveaus open.
+define( 'ARRAHMA_KINDERNIVEAUS_DICHT_OPTION', 'arrahma_kinderniveaus_dicht' );
 
 // Status per lesblok/lesgroep: 'open' | 'gesloten' (zichtbaar, niet kiesbaar) | 'verborgen'.
 define( 'ARRAHMA_SLOT_STATUS_OPTION',    'arrahma_slot_status' );
@@ -413,6 +419,23 @@ function arrahma_kinderen_niveaus(): array {
     return arrahma_niveaus_met_tekst( arrahma_niveaus_voor_categorie( 'kinderen' ) );
 }
 
+/** Kinderniveaus die dicht staan; alleen bekende niveaus tellen mee. */
+function arrahma_kinderniveaus_dicht(): array {
+    $dicht = get_option( ARRAHMA_KINDERNIVEAUS_DICHT_OPTION, [] );
+    if ( ! is_array( $dicht ) ) return [];
+    return array_values( array_intersect( array_map( 'strval', $dicht ), array_keys( arrahma_niveaus_voor_categorie( 'kinderen' ) ) ) );
+}
+
+/** Kinderniveaus waarop nu ingeschreven kan worden (met titel en tekst, voor het formulier). */
+function arrahma_kinderen_niveaus_open(): array {
+    return array_diff_key( arrahma_kinderen_niveaus(), array_flip( arrahma_kinderniveaus_dicht() ) );
+}
+
+/** Of een kind op dit niveau ingeschreven mag worden. Een leeg niveau laat de bestaande controles gelden. */
+function arrahma_kinderniveau_open( string $niveau ): bool {
+    return $niveau === '' || ! in_array( $niveau, arrahma_kinderniveaus_dicht(), true );
+}
+
 /** Niveaus die bij een doelgroep horen; de lijst zelf staat vast in arrahma_niveau_labels(). */
 function arrahma_niveaus_voor_categorie( string $categorie ): array {
     $per_categorie = [
@@ -594,6 +617,19 @@ function arrahma_roster_label( string $value ): string {
 const ARRAHMA_CLOSED_MESSAGE_DEFAULT = 'De inschrijvingen zijn op dit moment gesloten. Houd onze website en WhatsApp-groepen in de gaten voor het moment waarop de inschrijvingen weer opengaan.';
 
 /** Staan de inschrijvingen open? Standaard ja. */
+/** Of kinderen die pas volgend kalenderjaar 6 worden zich al mogen inschrijven. */
+function arrahma_kinderen_volgend_jaar(): bool {
+    return (bool) get_option( ARRAHMA_KINDEREN_VOLGEND_JAAR_OPTION, false );
+}
+
+/**
+ * Laagste leeftijd die een kind dit kalenderjaar moet bereiken. Normaal 6; staat de instelling
+ * aan, dan 5 — een kind dat dit jaar 5 wordt, wordt volgend jaar 6.
+ */
+function arrahma_kinderen_min_leeftijd(): int {
+    return ARRAHMA_KINDEREN_MIN_LEEFTIJD - ( arrahma_kinderen_volgend_jaar() ? 1 : 0 );
+}
+
 function arrahma_form_is_open(): bool {
     return get_option( ARRAHMA_FORM_MODE_OPTION, 'open' ) !== 'gesloten';
 }
@@ -983,6 +1019,14 @@ function arrahma_handle_submission( WP_REST_Request $request ) {
 
     $table = $wpdb->prefix . ARRAHMA_TABLE;
 
+    // ── Staat het gekozen kinderniveau open? (Een oude pagina kan nog een dicht niveau tonen.)
+    if ( $insert['inschrijving_voor'] === 'kinderen' && ! arrahma_kinderniveau_open( (string) $insert['niveau'] ) ) {
+        return new WP_Error( 'niveau_closed', 'Voor dit niveau is de inschrijving gesloten. Kies een ander niveau.', [
+            'status' => 409,
+            'niveau' => $insert['niveau'],
+        ] );
+    }
+
     // ── Capaciteitscontrole (race-conditie: iemand anders kan het tijdslot inmiddels hebben volgemaakt)
     // ── Is dit lesblok/lesgroep überhaupt open voor inschrijving?
     if ( $insert['rooster'] !== '' && ! arrahma_slot_open_voor( $insert['rooster'], arrahma_toegang_waarde( $data['toegang'] ?? '' ) ) ) {
@@ -1062,6 +1106,13 @@ function arrahma_handle_bulk_submission( array $data ) {
     $rooster_gevraagd = [];
     foreach ( $children as $child ) {
         if ( ! is_array( $child ) ) continue;
+        $niveau_kind = sanitize_text_field( $child['niveau'] ?? '' );
+        if ( ! arrahma_kinderniveau_open( $niveau_kind ) ) {
+            return new WP_Error( 'niveau_closed', 'Voor één of meer gekozen niveaus is de inschrijving gesloten. Kies een ander niveau.', [
+                'status' => 409,
+                'niveau' => $niveau_kind,
+            ] );
+        }
         $r = sanitize_text_field( $child['rooster'] ?? '' );
         if ( $r !== '' ) {
             $rooster_gevraagd[ $r ] = ( $rooster_gevraagd[ $r ] ?? 0 ) + 1;
@@ -4337,6 +4388,15 @@ function arrahma_settings_page() {
             ARRAHMA_CLOSED_MESSAGE_OPTION,
             sanitize_textarea_field( wp_unslash( $_POST['closed_message'] ?? '' ) )
         );
+        update_option( ARRAHMA_KINDEREN_VOLGEND_JAAR_OPTION, empty( $_POST['kinderen_volgend_jaar'] ) ? 0 : 1 );
+
+        // ── Kinderniveaus: wat niet aangevinkt is, staat dicht.
+        $niveaus_open = array_map( 'sanitize_key', (array) wp_unslash( $_POST['kinderniveau_open'] ?? [] ) );
+        update_option(
+            ARRAHMA_KINDERNIVEAUS_DICHT_OPTION,
+            array_values( array_diff( array_keys( arrahma_niveaus_voor_categorie( 'kinderen' ) ), $niveaus_open ) ),
+            false
+        );
 
         // ── Status per lesblok/lesgroep; alleen bekende sleutels en statussen worden bewaard.
         $ingestuurd = (array) ( $_POST['slot_status'] ?? [] );
@@ -4422,6 +4482,31 @@ function arrahma_settings_page() {
             <strong>Gesloten</strong>
             <span style="color:#888">— het formulier wordt verborgen en bezoekers zien onderstaand bericht.</span>
           </label>
+
+          <hr style="border:0;border-top:1px solid #eee;margin:1.1rem 0">
+
+          <label style="display:block">
+            <input type="checkbox" name="kinderen_volgend_jaar" value="1" <?= checked( arrahma_kinderen_volgend_jaar(), true, false ) ?>>
+            <strong>Kinderen die volgend jaar 6 worden</strong>
+            <span style="color:#888">— mogen zich ook inschrijven (geboren in <?= (int) wp_date( 'Y' ) - ARRAHMA_KINDEREN_MIN_LEEFTIJD + 1 ?>).
+            Uit: alleen kinderen die dit jaar <?= (int) ARRAHMA_KINDEREN_MIN_LEEFTIJD ?> worden of ouder zijn
+            (geboren in <?= (int) wp_date( 'Y' ) - ARRAHMA_KINDEREN_MIN_LEEFTIJD ?> of eerder).</span>
+          </label>
+
+          <hr style="border:0;border-top:1px solid #eee;margin:1.1rem 0">
+
+          <?php $niveaus_dicht = arrahma_kinderniveaus_dicht(); ?>
+          <p style="margin:0 0 .5rem"><strong>Niveaus kinderen</strong>
+            <span style="color:#888">— alleen aangevinkte niveaus zijn te kiezen op het formulier.</span></p>
+          <?php foreach ( arrahma_niveaus_voor_categorie( 'kinderen' ) as $niveau => $label ) : ?>
+            <label style="display:inline-block;margin:0 1.25rem .35rem 0">
+              <input type="checkbox" name="kinderniveau_open[]" value="<?= esc_attr( $niveau ) ?>" <?= checked( ! in_array( $niveau, $niveaus_dicht, true ), true, false ) ?>>
+              <?= esc_html( $label ) ?>
+            </label>
+          <?php endforeach; ?>
+          <?php if ( count( $niveaus_dicht ) === count( arrahma_niveaus_voor_categorie( 'kinderen' ) ) ) : ?>
+            <p style="color:#a06800;margin:.35rem 0 0">Alle niveaus staan dicht: kinderen kunnen zich nu niet inschrijven.</p>
+          <?php endif; ?>
         </div>
 
         <div style="background:#fff;border:1px solid #e0e0e0;border-radius:10px;padding:1.25rem 1.5rem;max-width:680px">
@@ -6033,12 +6118,17 @@ function arrahma_form_config(): string {
         ],
         'roosterCap'       => ARRAHMA_ROOSTER_CAP,
         'groepCap'         => ARRAHMA_GROEP_CAP,
+        'kinderLeeftijd'   => [
+            'min'          => arrahma_kinderen_min_leeftijd(),
+            'max'          => ARRAHMA_KINDEREN_MAX_LEEFTIJD,
+            'volgendJaar'  => arrahma_kinderen_volgend_jaar(),
+        ],
         'toegangParam'     => ARRAHMA_TOEGANG_PARAM,
         // De server zet de codes uit de link om naar lesmomenten: zo staat geen enkele code in de pagina.
         'toegang'          => arrahma_toegang_slots( arrahma_toegang_waarde( $_GET[ ARRAHMA_TOEGANG_PARAM ] ?? '' ) ),
         'kinderenRoosters' => array_keys( $kinderblokken ),
         'kinderenBlokken'  => $kinderblokken,
-        'niveausKinderen'  => arrahma_kinderen_niveaus(),
+        'niveausKinderen'  => arrahma_kinderen_niveaus_open(),
         'niveaus'          => arrahma_niveaus_met_tekst( arrahma_niveau_labels() ),
         'groepen'          => $groepen,
         'eigenLessen'      => $eigen,
@@ -6431,7 +6521,7 @@ function arrahma_form_html(): string {
 
     <!-- Bulk toelichting -->
     <div class="msf-info-box" id="bulkNote" style="display:none;margin-top:1.25rem">
-      Je schrijft <strong>meerdere kinderen (6 t/m 11 jaar)</strong> in met één set contact- en betaalgegevens. In de volgende stap voeg je elk kind afzonderlijk toe.
+      Je schrijft <strong>meerdere kinderen (<span data-kind-leeftijd>6 t/m 11 jaar</span>)</strong> in met één set contact- en betaalgegevens. In de volgende stap voeg je elk kind afzonderlijk toe.
     </div>
 
     <!-- Categorie (alleen bij één inschrijving) -->
@@ -6444,7 +6534,7 @@ function arrahma_form_html(): string {
         <input type="radio" name="inschrijving_voor" value="kinderen">
         <div class="msf-radio-card-text">
           <strong>Kinderen</strong>
-          <span>6 t/m 11 jaar</span>
+          <span data-kind-leeftijd>6 t/m 11 jaar</span>
         </div>
       </label>
 
@@ -6765,7 +6855,7 @@ function arrahma_form_html(): string {
     <div id="childrenList"></div>
 
     <button type="button" class="msf-add-child" onclick="addChild()">+ Nog een kind toevoegen</button>
-    <p class="msf-step-error" id="error-bulk-kinderen">Vul voor elk kind alle velden correct in (leeftijd 6 t/m 11 jaar).</p>
+    <p class="msf-step-error" id="error-bulk-kinderen">Vul voor elk kind alle velden correct in (leeftijd <span data-kind-leeftijd>6 t/m 11 jaar</span>).</p>
 
     <div class="msf-nav">
       <button class="msf-btn msf-btn-secondary" onclick="goBulk(1)">← Terug</button>
@@ -6943,6 +7033,18 @@ function arrahma_form_js(): string {
   const FORM_MODE_ENDPOINT      = CFG.endpoints.formMode;
 
   const ROOSTER_CAP             = CFG.roosterCap;
+
+  // Leeftijdsgrens kinderen, gemeten als de leeftijd die het kind dit kalenderjaar bereikt.
+  // Staat "volgend jaar 6" aan, dan is de ondergrens 5 (dit jaar 5 = volgend jaar 6).
+  const KIND_LEEFTIJD = Object.assign({ min: 6, max: 11, volgendJaar: false }, CFG.kinderLeeftijd || {});
+  const KIND_LEEFTIJD_TEKST = KIND_LEEFTIJD.volgendJaar
+    ? '6 t/m ' + KIND_LEEFTIJD.max + ' jaar (of 6 in ' + (new Date().getFullYear() + 1) + ')'
+    : KIND_LEEFTIJD.min + ' t/m ' + KIND_LEEFTIJD.max + ' jaar';
+  function kindLeeftijdOk(str) {
+    const age = ageThisYear(str);
+    return age >= KIND_LEEFTIJD.min && age <= KIND_LEEFTIJD.max;
+  }
+  document.querySelectorAll('[data-kind-leeftijd]').forEach(el => { el.textContent = KIND_LEEFTIJD_TEKST; });
 
   let currentStep      = 1;
   let selectedCategory = null;
@@ -7198,6 +7300,10 @@ function arrahma_form_js(): string {
     if (!wrap) return;
 
     const niveaus = CFG.niveausKinderen || {};
+    if (!Object.keys(niveaus).length) {
+      wrap.innerHTML = '<div class="msf-info-box">Op dit moment kun je je niet inschrijven op een niveau voor kinderen.</div>';
+      return;
+    }
     let html = '';
     Object.keys(niveaus).forEach(key => {
       html += '<label class="msf-radio-card">'
@@ -7849,8 +7955,7 @@ function arrahma_form_js(): string {
         gebEl.classList.add('error');
         valid = false;
       } else if (gebEl.value.trim()) {
-        const age = ageThisYear(gebEl.value);
-        if (age < 6 || age > 11) {
+        if (!kindLeeftijdOk(gebEl.value)) {
           gebEl.classList.add('error');
           valid = false;
         }
@@ -8022,6 +8127,8 @@ function arrahma_form_js(): string {
           fetchRoosterCounts();
           goBulk(2);
           alert('Eén of meer gekozen lesdagen-tijdsloten zijn helaas net vol geraakt. Kies een ander tijdslot voor het aangegeven kind.');
+        } else if (body && body.code === 'niveau_closed') {
+          alert(body.message + ' Vernieuw de pagina om de actuele niveaus te zien.');
         } else {
           alert('Er is iets misgegaan. Probeer het opnieuw of neem contact met ons op.');
         }
@@ -8118,10 +8225,9 @@ function arrahma_form_js(): string {
         gebErr.classList.add('visible');
         valid = false;
       } else if (gebEl && gebEl.value.trim() && selectedCategory === 'kinderen') {
-        const age = ageThisYear(gebEl.value);
-        if (age < 6 || age > 11) {
+        if (!kindLeeftijdOk(gebEl.value)) {
           gebEl.classList.add('error');
-          gebErr.textContent = 'Voor de categorie Kinderen geldt een leeftijd van 6 t/m 11 jaar.';
+          gebErr.textContent = 'Voor de categorie Kinderen geldt een leeftijd van ' + KIND_LEEFTIJD_TEKST + '.';
           gebErr.classList.add('visible');
           valid = false;
         }
@@ -8268,6 +8374,8 @@ function arrahma_form_js(): string {
           alert(isKind
             ? 'Dit lesdagen-tijdslot is helaas net vol geraakt. Kies een ander tijdslot.'
             : 'Deze lesgroep is helaas net vol geraakt. Kies een andere groep.');
+        } else if (body && body.code === 'niveau_closed') {
+          alert(body.message + ' Vernieuw de pagina om de actuele niveaus te zien.');
         } else {
           alert('Er is iets misgegaan. Probeer het opnieuw of neem contact met ons op.');
         }
